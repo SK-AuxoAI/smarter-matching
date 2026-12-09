@@ -1,0 +1,1076 @@
+The engine now applies the four hard filters in two layers:
+1. SQL prefiltering for performance.
+2. Python validation for defensive correctness.
+Conceptually:
+Clinician
+ + active/provider status
+ + contact availability
+ + provider level match
+ + provider title match
+ + specialty crosswalk match
+ + practicing preference
+1. Contact and provider eligibility
+A clinician must satisfy all of these:
+RecordTypeName = provider
+ProviderStatus = active
+IsDeleted != true
+PreferenceStatus not in:
+    Not Qualified
+    Not Interested
+ContactStatus not in:
+    Deceased
+    Do Not Contact
+DoNotCall != true
+HasDeathCertificate != true
+at least one of:
+    HomePhone
+    MobilePhone
+    Email
+The contact condition is:
+HomePhone is populated
+OR MobilePhone is populated
+OR Email is populated
+2. Provider level
+The order and clinician levels are normalized into categories:
+MD, DO, Physician, Doctor
+    -> PHYSICIAN
+
+NP, PA, CRNA,
+Advanced Practitioner,
+Advanced Practice
+    -> ADVANCED_PRACTICE
+The normalized clinician level must equal the normalized order level.
+3. Provider title
+Titles are normalized similarly:
+MD, DO -> PHYSICIAN
+NP, PA, CRNA -> ADVANCED_PRACTICE
+The normalized clinician title must equal the normalized order title.
+4. Specialty crosswalk
+Specialty matching now uses only the active SQL crosswalk:
+order_provider_match.opm_specialty_crosswalk
+A provider passes when:
+crosswalk.is_active = 1
+AND order_specialty_norm matches the order specialty
+AND clinician_specialty_norm matches the provider specialty
+AND specialty_match_tier >= 0.80
+AND provider preference is practicing or blank
+Direct exact specialty matching is no longer used as a fallback. An exact relationship must also be represented in the crosswalk.
+Execution flow
+1. SQL loads only possible clinicians
+2. Python rechecks provider/contact eligibility
+3. Python rechecks level and title compatibility
+4. Provider specialties and crosswalk are loaded
+5. Python applies the crosswalk specialty filter
+6. Final candidates are generated
+7. Features, scoring, and SHAP are computed
+The SQL query combines the initial filters to reduce data transfer. The Python stages are retained as a defensive validation layer and are recorded separately in timing and filter-audit results.
+########################
+SQL matching is better for the initial provider/contact eligibility filter because the Clinician table is large.
+
+SQL benefits:
+- Filters rows inside SQL Server
+- Uses indexes and query optimization
+- Transfers fewer rows to Python
+- Reduces memory and network usage
+- Usually improves latency significantly
+Python benefits:
+- Easier to maintain complex normalization rules
+- Useful for validating SQL results
+- Provides a safety layer if SQL logic changes
+- Easier to test with unit tests
+The best design is the current two-stage approach:
+SQL:
+    Apply provider status, contact, level, title, and specialty candidate filtering
+
+Python:
+    Recheck the returned rows for correctnes
+    ##################################
+load_filtered_clinicians() applies the main filters directly in SQL:
+provider status
+contact availability
+DoNotCall/deceased checks
+provider level
+provider title
+specialty crosswalk
+practicing preference
+Then Python performs a defensive validation:
+eligible_df = apply_provider_eligibility(clinicians_df)
+eligible_df = apply_order_provider_compatibility(order_df, eligible_df)
+This does not reload the full Clinician table. It validates only the SQL-filtered rows.
+
+In the latest Azure run:
+SQL clinician candidates:       6,340
+After Python validation:        6,319
+Rows removed by validation:        21
+This means SQL is the primary performance filter, while Python removes any SQL false positives caused by normalization differences.
+
+
+
+The production flow is now:
+SQL candidate filtering
+    ↓
+Provider specialty/crosswalk loading
+    ↓
+Python specialty tier calculation
+    ↓
+Feature computation
+    ↓
+Model inference
+    ↓
+SHAP computation
+
+########################################
+FEATURES:
+three features are computed as binary match indicators:
+assignment_type_match
+shift_type_match
+location_type_match
+Common matching logic
+For each feature:
+1. Read the order value.
+2. Read the clinician value.
+3. Split values on:
+comma ,
+semicolon ;
+pipe |
+4. Normalize to lowercase and trim whitespace.
+5. If either side is empty, return NULL.
+6. If any token matches exactly, return 1.0.
+7. Otherwise check the SQL mapping table.
+8. If the mapping relation is match or close, return 1.0.
+9. Otherwise return 0.0.
+Assignment type
+Inputs:
+Order.AssignmentType
+Clinician.AssignmentType
+Mapping table:
+order_provider_match.opm_assignment_type_token_mapping
+Output:
+assignment_type_match = 1.0, 0.0, or NULL
+Shift type
+Inputs:
+Order.ShiftType
+Clinician.ShiftType
+Mapping table:
+order_provider_match.opm_shift_type_token_mapping
+Output:
+shift_type_match = 1.0, 0.0, or NULL
+Location type
+Inputs:
+Order.LocationType
+Clinician.LocationType
+Mapping table:
+order_provider_match.opm_location_type_token_mapping
+Output:
+location_type_match = 1.0, 0.0, or NULL
+Important behavior
+Exact token matching is checked before the SQL mapping table:
+Order token = Clinician token
+    -> 1.0
+If exact matching fails, the SQL mapping table is used:
+relation = match or close
+    -> 1.0
+otherwise
+    -> 0.0
+The current Azure configuration uses:
+MAPPING_MODE=sql
+Therefore, all three mapping tables are loaded from SQL.
+
+If a mapping table is empty or unavailable, exact token matches still work, but non-exact mapped matches will return 0.0. If either order or clinician value is missing, the feature returns NULL.
+
+    
+9:56 AM
+
+
+
+
+
+
+
+
+for those 3 features  do we need to update anything to make it  fatser load/feature calculation?
+
+
+
+
+
+
+
+9:58 AM
+
+
+
+
+
+No major logic change is required for these three features. Their calculation is already lightweight:
+- Mapping tables contain only 50, 30, and 8 rows.
+- Feature calculation runs against only the final ~6,000 candidates.
+- The current feature-preparation time is under one second.
+The useful optimization is to cache the mapping tables instead of loading them from SQL for every inference:
+Current:
+Every request → load 3 mapping tables → build mapping pairs
+
+Optimized:
+First request → load 3 mapping tables → cache mapping pairs
+Later requests → reuse cached mappings
+The cache should be refreshed when:
+- the application restarts
+- an administrator explicitly refreshes it
+- a configurable TTL expires
+I would not push assignment, shift, or location matching into the SQL candidate filter unless those fields are intended to exclude candidates. They are currently model features, not hard eligibility filters. Moving them into SQL could change the candidate population and model behavior.
+
+Recommended action:
+Keep the current feature logic.
+Add a process-level cache for the three small mapping tables.
+Keep exact token matching plus SQL mapping relations.
+This would reduce repeated SQL calls, but it will not materially change the current 10–11 second end-to-end inference time. The larger performance gains come from clinician, specialty, and historical-data loading.
+
+##########################
+4-6 features:
+locums_only
+geographic_preference_match
+license_state_match
+1. locums_only
+Source:
+Clinician.LocumsOnly
+Logic:
+true, 1, yes, y -> 1.0
+anything else or null -> 0.0
+This is converted to a numeric binary feature.
+2. geographic_preference_match
+Sources:
+Order account shipping state
+Clinician geographic preferences
+The engine:
+1. Extracts valid US state abbreviations.
+2. Supports values separated by commas, semicolons, hyphens, or spaces.
+3. Checks whether the order state exists in the clinician’s geographic preference states.
+Output:
+state overlap exists -> 1.0
+no overlap -> 0.0
+Example:
+Order state: TX
+Clinician preferences: FL;TX;GA
+Result: 1.0
+3. license_state_match
+Sources:
+Order account shipping state
+Clinician active license states
+The engine extracts US state abbreviations from both values and checks for overlap.
+
+Output:
+licensed in order state -> 1.0
+not licensed in order state -> 0.0
+Example:
+Order state: TX
+Active license states: CA;TX;NY
+Result: 1.0
+These features are calculated in Python after candidate generation. They are lightweight set-overlap operations and are not current performance bottlenecks.
+#######################################
+next three features are:
+distance_from_job_miles
+cv_recency
+backdoor_recent
+1. distance_from_job_miles
+Sources:
+Clinician.MailingLatitude
+Clinician.MailingLongitude
+Order account latitude/longitude
+The engine uses the Haversine formula to calculate the straight-line distance in miles.
+distance_from_job_miles = distance between clinician and job location
+If any coordinate is unavailable, the result becomes NULL.
+2. cv_recency
+Source:
+Clinician.CVReceivedDate
+The engine compares the CV date with the order date.
+
+Default lookback:
+24 months
+Logic:
+CV date within the previous 24 months and on/before order date -> 1.0
+CV date older than 24 months -> 0.0
+CV date missing -> NULL
+3. backdoor_recent
+Source:
+dbo.BackdoorNotes
+The engine checks:
+WhoId matches ProviderSalesforceId
+BackdoorNotes is truthy
+CreatedDate is before the order date
+CreatedDate is within the previous 24 months
+Output:
+qualifying recent note exists -> 1.0
+no qualifying recent note -> 0.0
+source unavailable/empty -> marked missing
+For the tested 2019 order, BackdoorNotes created in 2026 are correctly excluded because they occur after the order date.
+###############################
+next three features are:
+present_history
+job_response
+board_certification_match
+1. present_history
+Source:
+dbo.Present
+The engine checks whether the provider had a recent presentation:
+ProviderSalesforceId matches
+PresentDate is before the order date
+PresentDate is within the previous 24 months
+Output:
+recent presentation exists -> 1.0
+no recent presentation -> 0.0
+2. job_response
+Source:
+dbo.JobResponse
+The engine checks whether the provider responded to the same order:
+ProviderSalesforceId matches
+OrderSalesforceId matches
+DateofResponse is on or before the order date
+The default configuration is inclusive of the order date.
+
+Output:
+matching response exists -> 1.0
+no matching response -> 0.0
+3. board_certification_match
+Sources:
+Order specialty
+Order secondary specialty
+Order board-certification requirement
+Clinician board-certified specialties
+Logic:
+Requirement = No or Negotiable
+    -> 1.0
+
+Requirement = Yes
+    and provider specialty matches order specialty
+    -> 1.0
+
+Requirement = Yes
+    and no specialty match
+    -> 0.0
+
+Requirement is missing or unrecognized
+    -> NULL
+The specialty comparison uses normalized tokens from the order’s primary/secondary specialty and the clinician’s board-certified specialties.
+
+    
+10:03 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Work locallyLocal
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+################################
+next three features are:
+imlc_flag
+order_daily_rate
+rate_vs_specialty_median
+1. imlc_flag
+Source:
+Clinician.Has_Had_LOQ__c
+Logic:
+Value contains "yes" -> 1.0
+Value equals "no"   -> 0.0
+Missing/other value  -> NULL
+
+
+order_daily_rate
+Source:
+Order.Daily_Rate__c
+Logic:
+positive numeric rate -> that rate
+zero, negative, invalid, or missing -> NULL
+This is an order-level value and is repeated for each provider candidate.
+3. rate_vs_specialty_median
+Sources:
+Current order daily rate
+Historical orders
+The engine:
+1. Selects historical orders with the same specialty.
+2. Keeps orders created before the current order.
+3. Limits history to the previous six months.
+4. Excludes non-positive rates.
+5. Calculates the median historical daily rate.
+6. Divides the current order rate by that median.
+Formula:
+rate_vs_specialty_median =
+    current_order_daily_rate / historical_specialty_median_rate
+If the current rate or historical median is unavailable, the feature is NULL.
+
+    
+NOTE:
+Currently, imlc_flag does not check active license availability.
+
+It uses only:
+Clinician.Has_Had_LOQ__c
+Logic:
+Yes -> 1.0
+No  -> 0.0
+Other/missing -> NULL
+Active license coverage is handled separately by:
+license_state_match
+That feature checks whether the provider has an active license in the order’s state.
+
+Therefore:
+imlc_flag       = Has_Had_LOQ__c indicator
+license_state_match = active state-license match
+We should not combine active-license logic into imlc_flag without confirming the business definition and retraining or revalidating the model. If imlc_flag is intended to mean “provider has an active IMLC license,” then the feature definition and model contract need to be changed explicitly.
+#######################
+next three features are:
+rate_vs_historical_presents
+axuall_years_experience
+axuall_procedure_count_12m
+1. rate_vs_historical_presents
+Sources:
+dbo.Present
+Historical orders
+The engine:
+1. Selects recent presentations within the configured lookback period.
+2. Keeps presentations before the current order date.
+3. Joins them to historical orders using PresentOrderId.
+4. Excludes the current order.
+5. Keeps positive daily rates.
+6. Uses up to the three most recent presentations per provider.
+7. Calculates the provider’s average historical presented rate.
+8. Divides the current order rate by that average.
+Formula:
+current_order_rate / provider_average_presented_rate
+If no usable presentation history or rate exists, the result is NULL.
+2. axuall_years_experience
+Source:
+axuall.clinician_training
+The engine:
+1. Excludes records where training_type = medical school.
+2. Finds the earliest valid training start year per provider NPI.
+3. Calculates:
+order_year - earliest_training_start_year
+If no valid training record exists, the result is NULL.
+3. axuall_procedure_count_12m
+Source:
+axuall.clinician_procedures
+The engine:
+1. Matches records by provider NPI.
+2. Keeps claims before the order date.
+3. Limits records to the previous 12 months.
+4. Counts distinct procedure_code values per provider.
+If no matching procedure records exist, the result is NULL.
+############################
+next three features are:
+axuall_diagnosis_count_12m
+risk_decision
+cred_status
+1. axuall_diagnosis_count_12m
+Source:
+axuall.clinician_diagnoses
+The engine:
+1. Matches records by provider NPI.
+2. Keeps records before the order date.
+3. Limits records to the previous 12 months.
+4. Counts distinct icd_code values per provider.
+If no usable diagnosis data exists, the result is NULL.
+2. risk_decision
+Source:
+dbo.RiskReview
+The engine:
+1. Matches by ProviderSalesforceId.
+2. Keeps rows with a valid EndDate.
+3. Keeps rows where EndDate is before the order date.
+4. Selects the latest applicable review per provider.
+5. Uses the corresponding RiskDecision.
+Examples:
+Approved
+Tier 1
+Tier 2
+Hold
+Do Not Use
+If the table is unavailable or no source data is loaded, the feature is marked:
+"Missing"
+If the table is available but a provider has no matching review, it becomes:
+"None"
+3. cred_status
+Source:
+dbo.Credentialing
+The engine matches by ProviderSalesforceId.
+
+Current logic:
+ApprovedUntil > order date
+    -> Credentialed
+
+ApprovedUntil <= order date
+    -> Previously Credentialed
+
+CredentialingStatus in:
+    App Sent
+    App Requested
+    In Process
+    App Received
+    -> In Process
+
+Otherwise
+    -> Not Credentialed
+The current code does not require CreatedDate, because your SQL table does not expose that column.
+
+If the credentialing table is unavailable or no credentialing dataframe is loaded, the feature is marked:
+"Missing"
+
+#####################
+specialty_match_tier
+Sources:
+Order specialty
+Provider specialty records
+order_provider_match.opm_specialty_crosswalk
+The engine:
+1. Loads provider specialties from dbo.ProviderSpecialty.
+2. Loads active rows from opm_specialty_crosswalk.
+3. Normalizes specialty names.
+4. Matches the provider specialty to the order specialty through the crosswalk.
+5. Selects the highest matching tier for each provider.
+Example:
+specialty_match_tier = 1.0
+The provider is retained only when:
+specialty_match_tier >= 0.80
+The value is also passed into the model as a numeric feature.
+
+Direct exact matching is no longer used as a fallback. An exact relationship must be represented in the SQL crosswalk.
+#########################
+
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/ready
+
+curl -s -X POST "http://127.0.0.1:8000/v1/orders/a0LVB00000E6vQB2AZ/recommendations" -H "Content-Type: application/json" -d '{"persist_outputs": true}' -o /tmp/fresh_order.json -w "\nHTTP_STATUS:%{http_code}\n"
+
+python -c 'import json; p=json.load(open("/tmp/fresh_order.json")); print("Run:",p.get("InferenceRunId")); print("Candidates:",p.get("CandidateCount")); print("Persistence:",p.get("OutputPersistence")); print("Timing:",p.get("TimingSummary")); [print(t["Stage"],t["ElapsedSeconds"],t["Status"],t.get("RowCount")) for t in p.get("Timings",[])]'
+
+python -c 'import json; p=json.load(open("/tmp/fresh_order.json")); print("Run:",p.get("InferenceRunId")); print("Order:",p.get("OrderSalesforceId")); print("Candidates:",p.get("CandidateCount")); print("Recommendations:",len(p.get("Recommendations",[]))); print("FeatureCompleteness:",p.get("FeatureCompleteness")); print("Persistence:",p.get("OutputPersistence")); print("Timing:",p.get("TimingSummary"))'
+
+python -c 'import json; p=json.load(open("/tmp/fresh_order.json")); [print(t["Stage"],t["ElapsedSeconds"],t["Status"],t.get("RowCount")) for t in p.get("Timings",[])]'
+
+python -c 'import json; p=json.load(open("/tmp/fresh_order.json")); [print(t) for t in p.get("Timings",[]) if t["Stage"]=="shap_dispatch"]'
+
+####################
+Ways to reduce persistence time
+1. Use safe bulk inserts with fast_executemany and explicitly sized string parameters.
+2. Insert in chunks, for example 1,000–5,000 rows per batch.
+3. Use a SQL Server staging table and set-based INSERT.
+4. Persist predictions and SHAP asynchronously after returning the inference response.
+5. Store SHAP only for a smaller configurable top-K, such as 25 or 50 instead of 100.
+The biggest optimization is fixing the bulk-insert binding so fast_executemany can be safely re-enabled. Increasing Container App CPU alone will have limited impact because the bottleneck is SQL write round trips.
+############3
+Azure infra:
+Container App: ca-scoring-uat-eastus2-001
+Revision:      --0000012
+Image:         optimized-20261204-010
+CPU:           1 vCPU
+Memory:        2 GiB
+Min replicas:  1
+Max replicas:  2
+Scaling:       Consumption
+Target port:   8000
+Mapping mode:  sql
+SHAP_ENABLED:  true
+PERSIST_SHAP:  true
+SQL_WRITE_ENABLED: true
+############################
+Good candidates for scheduled precomputation
+Create a provider-level table such as:
+scoring.ProviderFeatureSnapshot
+Recommended precomputed values:
+ProviderSalesforceId
+NPI
+locums_only
+imlc_flag
+geographic_preferences
+active_license_states
+mailing_latitude
+mailing_longitude
+cv_received_date
+board_certified_specialties
+training_start_year
+axuall_years_experience_base
+axuall_procedure_count_12m
+axuall_diagnosis_count_12m
+backdoor_recent_current
+present_history_current
+risk_decision_current
+cred_status_current
+last_snapshot_utc
+These are mostly provider-level values and can be refreshed hourly or daily.
+Features that should remain dynamic
+These depend on the actual order and should be calculated during inference:
+assignment_type_match
+shift_type_match
+location_type_match
+geographic_preference_match
+license_state_match
+distance_from_job_miles
+cv_recency
+job_response
+board_certification_match
+order_daily_rate
+rate_vs_specialty_median
+rate_vs_historical_presents
+specialty_match_tier
+risk_decision as-of order date
+cred_status as-of order date
+Important date consideration
+The current engine uses the order’s EntryDate as the reference date. Therefore, features such as:
+backdoor_recent
+present_history
+risk_decision
+cred_status
+cv_recency
+procedure_count
+diagnosis_count
+must be computed as-of the order date for historical correctness.
+
+If the system only scores current orders, hourly snapshots are safe. If it scores old orders, use dated snapshots, for example:
+ProviderSalesforceId
+SnapshotDate
+FeatureName
+FeatureValue
+Best architecture
+Scheduled job
+    ↓
+ProviderFeatureSnapshot
+    ↓
+Inference loads provider snapshot
+    ↓
+Dynamic order-specific features
+    ↓
+Model scoring and SHAP
+This can reduce:
+- repeated Axuall table reads
+- repeated BackdoorNotes/RiskReview/Credentialing reads
+- repeated Present and JobResponse aggregation
+- repeated provider training/procedure/diagnosis aggregation
+The current feature-calculation stage is only a few seconds. The largest current delay is still output persistence, so precomputation will help database loading but will not by itself eliminate the 262-second write stage.
+##############################
+Currently, before Stage 2 writes to SQL, the remaining records are held only in the Container App process memory:
+remaining_predictions_df
+feature_df
+They are queued in the in-process background worker and then written to SQL in 5,000-row batches.
+
+Therefore:
+- They are not saved to Blob Storage.
+- They are not saved to a queue.
+- They are not available through the API response immediately.
+- If the container restarts before Stage 2 finishes, the in-memory remaining records can be lost.
+The client UI currently receives only the top 100 records from the API response.
+
+After Stage 2 completes, the remaining records can be consumed from:
+scoring.InferencePredictions
+scoring.InferenceShapValues
+using the InferenceRunId.
+
+For a durable UI/API design, we should add:
+GET /v1/inference-runs/{run_id}/status
+GET /v1/inference-runs/{run_id}/recommendations?limit=100
+The API could report:
+{
+  "inference_run_id": "...",
+  "status": "PARTIAL",
+  "ready_prediction_rows": 100,
+  "remaining_prediction_rows": 34853,
+  "shap_rows_written": 2500
+}
+The stronger production design is to save the remaining scored data to Blob Storage and publish a Service Bus message. A worker would then write the batches to SQL. That protects the remaining records from container restarts and allows the UI/API to poll progress safely.
+########################
+Below is the architecture currently implemented, with the recommended durable Stage 2 path shown as an optional replacement.
+```mermaid
+flowchart TD
+    UI[Client UI] --> API[REST API<br/>POST /v1/orders/{order_id}/recommendations]
+
+    API --> LOAD[Load order and candidate providers]
+    LOAD --> FILTER[SQL authoritative filters<br/>status/contact/level/title/specialty]
+    FILTER --> HISTORY[Load account and historical data]
+    HISTORY --> FEATURES[Compute 25 model features]
+    FEATURES --> SCORE[Score all candidates]
+    SCORE --> RANK[Deterministic ranking]
+
+    RANK --> TOP[Select ranks 1-100]
+    RANK --> REM[Select ranks 101+]
+
+    TOP --> TOPMEM[Top-100 data in request memory]
+    TOPMEM --> TOPSHAP[Compute SHAP for top 100<br/>2,500 rows]
+    TOPSHAP --> TOPSQL1[(scoring.InferencePredictions)]
+    TOPSHAP --> TOPSQL2[(scoring.InferenceShapValues)]
+
+    TOPSQL1 --> STATUS1[Rows marked READY_TOP_N]
+    TOPSQL2 --> STATUS1
+
+    STATUS1 --> RESP[Return HTTP response<br/>100 recommendations + InferenceRunId]
+    RESP --> UI
+
+    REM --> CURRENTMEM[Current implementation:<br/>remaining rows held in Container App memory]
+    CURRENTMEM --> WORKER[Background persistence worker]
+    WORKER --> BATCH[Split into batches<br/>1,000-5,000 rows]
+    BATCH --> REMSCORE[(scoring.InferencePredictions)]
+    BATCH --> REMSHAP[(scoring.InferenceShapValues)]
+    REMSCORE --> COMPLETE[Rows marked COMPLETE]
+    REMSHAP --> COMPLETE
+
+    COMPLETE --> TIMING[(scoring.InferenceTiming)]
+    STATUS1 --> TIMING
+
+    REM -. Recommended durable replacement .-> BLOB[Azure Blob Storage<br/>scored batch files]
+    BLOB --> QUEUE[Service Bus / Storage Queue<br/>run_id + blob path + batch range]
+    QUEUE --> DURABLEWORKER[Durable batch worker]
+    DURABLEWORKER --> REMSCORE
+    DURABLEWORKER --> REMSHAP
+```
+Stage 1 procedure
+1. Load the order and eligible providers.
+2. Compute features for all candidates.
+3. Score and rank all candidates.
+4. Select ranks 1–100.
+5. Keep the top-100 rows in request memory temporarily.
+6. Write 100 prediction rows to:
+scoring.InferencePredictions
+with:
+ExplanationStatus = READY_TOP_N
+7. Compute SHAP for the top 100 providers.
+8. Write approximately 2,500 SHAP rows to:
+scoring.InferenceShapValues
+9. Return the top 100 records and the InferenceRunId to the REST client.
+The response currently contains:
+{
+  "InferenceRunId": "...",
+  "CandidateCount": 100,
+  "Recommendations": [],
+  "OutputPersistence": {
+    "status": "PARTIAL",
+    "stage1_status": "READY_TOP_N"
+  }
+}
+Stage 2 procedure
+The remaining ranks 101 onward are currently held in Container App memory and processed by a background worker.
+
+For each batch:
+1. Write prediction rows to scoring.InferencePredictions.
+2. Compute SHAP values for that batch.
+3. Write SHAP rows to scoring.InferenceShapValues.
+4. Mark prediction rows as:
+ExplanationStatus = COMPLETE
+5. Record timings in:
+scoring.InferenceTiming
+When complete, the run should contain:
+READY_TOP_N: 100 rows
+COMPLETE: remaining rows
+How the UI consumes results
+The recommended client procedure is:
+1. Call the POST inference endpoint.
+2. Immediately display the 100 returned recommendations.
+3. Save the returned InferenceRunId.
+4. Poll a run-status endpoint, ideally:
+GET /v1/inference-runs/{InferenceRunId}/status
+5. Once the status becomes COMPLETE, request additional results:
+GET /v1/inference-runs/{InferenceRunId}/recommendations?offset=100&limit=100
+The current API does not yet provide these GET endpoints, so the UI must currently use the initial response for the top 100 and query SQL directly or wait for a future status/results API.
+Architecture recommendation
+The current Stage 2 memory-based worker works for testing, but it is not fully durable. If the Container App restarts, remaining in-memory records can be lost.
+
+For production, use:
+Remaining predictions/features
+        ↓
+Azure Blob Storage
+        ↓
+Service Bus or Storage Queue
+        ↓
+Durable batch worker
+        ↓
+SQL prediction and SHAP tables
+The top-100 path can remain synchronous and SQL-backed, while the remaining records should use Blob Storage plus a durable queue.
+#####################
+account_context_load is a broad historical-data stage; the name is misleading. It does not only load dbo.Account.
+
+For the 34,953 candidates, it currently loads:
+Axuall licenses
+Axuall training
+Axuall procedures
+Axuall diagnoses
+BackdoorNotes
+RiskReview
+Credentialing
+Present
+JobResponse
+Salesforce Task
+Historical Order data
+The current implementation runs these source queries in parallel using six SQL connections, but the stage still took:
+31.696 seconds
+Main bottleneck
+The biggest issue is the historical order query. It currently reads the entire order table:
+SELECT SalesforceId,
+       Specialty,
+       CreatedDate,
+       Start__c,
+       End__c,
+       Shipping_State__c,
+       Daily_Rate__c
+FROM dbo.[Order]
+Only a small subset of those orders is actually needed: orders referenced by historical Present records.
+Better design
+Use a two-step history load:
+1. Load relevant Present rows for candidate providers
+2. Extract their historical PresentOrderId values
+3. Load only those matching orders
+4. Load the other provider-history tables in parallel
+Conceptually:
+SELECT
+    p.ProviderSalesforceId,
+    p.PresentOrderId,
+    p.PresentDate
+FROM dbo.Present p
+WHERE p.ProviderSalesforceId IN (...candidate IDs...)
+  AND p.PresentDate >= DATEADD(month, -24, @OrderDate)
+  AND p.PresentDate < @OrderDate;
+Then:
+SELECT
+    o.SalesforceId,
+    o.Start__c,
+    o.End__c,
+    o.Shipping_State__c,
+    o.Daily_Rate__c
+FROM dbo.[Order] o
+WHERE o.SalesforceId IN (...PresentOrderId values...);
+This avoids scanning the entire order table.
+
+Note:
+No, this optimization should not change the business logic, provided the historical order query is restricted only after collecting the relevant PresentOrderId values.
+
+The v1.6.2 features use historical orders only for presented-order history:
+- present_history
+- rate_vs_historical_presents
+- presented_short_duration_24m
+- presented_long_duration_24m
+- presented_outside_preferred_states_24m
+The optimized flow still preserves the rules:
+Only Present records for the candidate provider
+Only the previous 24 months
+PresentDate < current order date
+Exclude the current order
+Use Start__c and End__c for duration
+Use Shipping_State__c for geographic history
+Use the latest/valid matching historical order data
+The order lookup should use a left join or equivalent behavior so missing historical order details remain available as null:
+Present exists, historical Order exists
+    → compute the comparable feature
+
+Present exists, historical Order missing
+    → feature remains null
+
+No qualifying Present history
+    → feature remains null or zero according to its defined contract
+This does not affect:
+- current-order filtering
+- specialty matching
+- provider/contact eligibility
+- risk decision
+- credentialing
+- license matching
+- task counts
+- model scoring rules
+The only case where it could change behavior is if the business definition requires historical orders that were never associated with a Present record. The finalized v1.6.2 notebook defines these features from presented-order history, so restricting historical orders to PresentOrderId values is consistent with the model logic.
+
+The safe implementation is:
+Load qualifying Present rows
+    ↓
+Collect distinct PresentOrderId values
+    ↓
+Load only those orders and required columns
+    ↓
+Left-join order details to Present history
+    ↓
+Compute the same features and null behavior
+This should reduce data transfer and avoid scanning the entire dbo.[Order] table without changing the feature definitions.
+
+
+################
+
+NOTE:
+1. for fee table we already have read access right, chek this and corect it:(Source-table read access)
+2. Precomputed provider tables: how frequently we need to compute this( once in hour, once in a day???). do we nend to create a separate microserivce for that???
+
+
+1. Source-table read access
+The deployed inference has successfully read the source tables during recent Azure runs, so the managed identity already has effective SELECT access to the tables used by the current engine.
+
+This includes:
+dbo.Account
+dbo.[Order]
+dbo.Clinician
+dbo.ProviderSpecialty
+dbo.Present
+dbo.JobResponse
+dbo.Task
+dbo.BackdoorNotes
+dbo.RiskReview
+dbo.Credentialing
+axuall.clinician_state_licenses
+axuall.clinician_training
+axuall.clinician_procedures
+axuall.clinician_diagnoses
+order_provider_match.opm_specialty_crosswalk
+order_provider_match.opm_assignment_type_token_mapping
+order_provider_match.opm_shift_type_token_mapping
+order_provider_match.opm_location_type_token_mapping
+However, successful access does not prove that rows exist. For example, rows=0 can mean either no matching data or an access/schema issue.
+
+The DBA can confirm permissions explicitly:
+SELECT
+    OBJECT_SCHEMA_NAME(object_id) AS SchemaName,
+    OBJECT_NAME(object_id) AS TableName,
+    HAS_PERMS_BY_NAME(
+        QUOTENAME(OBJECT_SCHEMA_NAME(object_id))
+        + '.' + QUOTENAME(OBJECT_NAME(object_id)),
+        'OBJECT',
+        'SELECT'
+    ) AS HasSelectPermission
+FROM sys.objects
+WHERE object_id IN
+(
+    OBJECT_ID('dbo.Account'),
+    OBJECT_ID('dbo.[Order]'),
+    OBJECT_ID('dbo.Clinician'),
+    OBJECT_ID('dbo.ProviderSpecialty'),
+    OBJECT_ID('dbo.Present'),
+    OBJECT_ID('dbo.JobResponse'),
+    OBJECT_ID('dbo.Task'),
+    OBJECT_ID('dbo.BackdoorNotes'),
+    OBJECT_ID('dbo.RiskReview'),
+    OBJECT_ID('dbo.Credentialing')
+);
+The application does not need additional SELECT permissions for tables it already reads successfully.
+
+It will need new permissions only for the new precomputed and consolidated output tables.
+2. How frequently should provider features be computed?
+A good initial schedule is:
+Data type	Recommended refresh
+Clinician profile, geography, board data	Daily
+License and training data	Daily
+Procedure and diagnosis aggregates	Hourly
+Presents and historical rates	Hourly
+Job responses and tasks	Every 15–60 minutes
+RiskReview and Credentialing	Every 15–60 minutes
+Backdoor notes	Every 15–60 minutes
+
+
+For the first implementation, use one hourly refresh for simplicity:
+ProviderFeatureSnapshot: daily or hourly
+ProviderHistoryAggregate: hourly
+Risk, credential, and backdoor data can be refreshed more frequently later if the business requires near-real-time behavior.
+
+The refresh tables must be date-aware. Each row should contain:
+ProviderSalesforceId
+EffectiveDate
+SnapshotAtUtc
+This ensures inference uses data valid before the order date rather than blindly using the latest current value.
+3. Do we need a separate microservice?
+Not necessarily.
+
+The recommended first implementation is an Azure Container Apps Job:
+Azure Container Apps Job
+    runs hourly
+    reads source SQL tables
+    aggregates provider history
+    writes ProviderFeatureSnapshot
+    writes ProviderHistoryAggregate
+This is preferable to running the refresh inside the API because:
+- it does not block inference requests;
+- it can retry independently;
+- it can be scheduled hourly;
+- it can reuse the existing repository and feature code;
+- it can use a separate managed identity with only source-read and snapshot-write permissions.
+A separate microservice becomes useful later if:
+- refresh logic has an independent release cycle;
+- refreshes take a long time;
+- multiple consumers need the same feature snapshots;
+- separate scaling or monitoring is required.
+For now, request the DBA to create the two snapshot tables and grant the refresh job identity:
+GRANT SELECT, INSERT, UPDATE
+ON OBJECT::scoring.ProviderFeatureSnapshot
+TO [feature-refresh-identity];
+
+GRANT SELECT, INSERT, UPDATE
+ON OBJECT::scoring.ProviderHistoryAggregate
+TO [feature-refresh-identity];
+The inference Container App identity only needs:
+GRANT SELECT
+ON OBJECT::scoring.ProviderFeatureSnapshot
+TO [id-scoring-uat-eastus2-001];
+
+GRANT SELECT
+ON OBJECT::scoring.ProviderHistoryAggregate
+TO [id-scoring-uat-eastus2-001];
+This keeps inference read-only against the precomputed tables and separates refresh permissions from API permissions.
+
+##############################
+    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

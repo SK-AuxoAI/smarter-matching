@@ -1,0 +1,45 @@
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+/.aws/
+
+# Python caches, environments, and build outputs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+.pytest-tmp/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.ipynb_checkpoints/
+
+# Local tooling
+/.agents/
+/.codex/
+
+# Local reference files and analysis outputs
+/AzureDataLake_Data_Dictionary.xlsx
+/OPM_Azure_Data_Lake_Tables.xlsx
+/specialty_mapping.xlsx
+/field_mapping_audit.json
+/updated_azure_mapping_audit.json
+/OPM_V1_3_Single_Order_Inference.ipynb
+
+# Uncomment to keep the model binary local (the app will need a copy at runtime).
+# /models/opm_lgbm_classifier_v1_3.pkl
