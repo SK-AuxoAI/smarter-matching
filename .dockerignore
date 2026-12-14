@@ -1,0 +1,6 @@
+.git
+tests
+*.tar
+__pycache__
+*.pyc
+venv
