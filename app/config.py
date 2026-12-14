@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     presents_table: str = Field(default="dbo.Present", alias="PRESENT_TABLE")
     job_response_table: str = Field(default="dbo.JobResponse", alias="JOB_RESPONSE_TABLE")
     predictions_table: str = Field(default="scoring.InferencePredictions", alias="PREDICTIONS_TABLE")
+    inference_results_table: str = Field(default="scoring.InferenceResults", alias="INFERENCE_RESULTS_TABLE")
     timing_table: str = Field(default="scoring.InferenceTiming", alias="TIMING_TABLE")
     filter_audit_table: str = Field(default="", alias="FILTER_AUDIT_TABLE")
     feature_audit_table: str = Field(default="", alias="FEATURE_AUDIT_TABLE")
@@ -59,6 +60,9 @@ class Settings(BaseSettings):
     persistence_batch_size: int = Field(default=5000, alias="PERSISTENCE_BATCH_SIZE")
     persist_remaining_shap: bool = Field(default=True, alias="PERSIST_REMAINING_SHAP")
     async_remaining_persistence: bool = Field(default=True, alias="ASYNC_REMAINING_PERSISTENCE")
+    # Legacy prediction/SHAP tables are opt-in for temporary UAT comparison.
+    # Normal inference writes only to InferenceResults and InferenceTiming.
+    legacy_validation_writes: bool = Field(default=False, alias="LEGACY_VALIDATION_WRITES")
     historical_query_workers: int = Field(default=6, alias="HISTORICAL_QUERY_WORKERS")
     mapping_mode: str = Field(default="sql", alias="MAPPING_MODE")
 
@@ -115,12 +119,14 @@ class Settings(BaseSettings):
 
     @property
     def output_tables(self) -> list[str]:
-        tables = [self.predictions_table, self.timing_table]
+        tables = [self.inference_results_table, self.timing_table]
+        if self.legacy_validation_writes:
+            tables.append(self.predictions_table)
         if self.filter_audit_table:
             tables.append(self.filter_audit_table)
         if self.feature_audit_table:
             tables.append(self.feature_audit_table)
-        if self.shap_enabled and self.shap_table:
+        if self.legacy_validation_writes and self.shap_enabled and self.shap_table:
             tables.append(self.shap_table)
         return tables
 

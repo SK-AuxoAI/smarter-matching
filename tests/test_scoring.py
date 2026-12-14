@@ -14,6 +14,11 @@ class DummyModel:
             return [[0.2, 0.8]]
         return [[0.2, 0.8], [0.7, 0.3]]
 
+    def predict(self, X, pred_contrib=False, num_iteration=None):
+        if pred_contrib:
+            return [[0.0] * 26 for _ in range(len(X))]
+        return [0.8 for _ in range(len(X))]
+
 
 class InvalidModel:
     def predict_proba(self, X, num_iteration=None):
@@ -23,7 +28,7 @@ class InvalidModel:
 @pytest.fixture
 def scorer(tmp_path):
     contract_path = tmp_path / "feature_contract.json"
-    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_3.json").read_text(encoding="utf-8"), encoding="utf-8")
+    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_6.json").read_text(encoding="utf-8"), encoding="utf-8")
     model_path = tmp_path / "model.pkl"
     model_path.write_bytes(pickle.dumps(DummyModel()))
 
@@ -52,7 +57,7 @@ def make_feature_df():
             "location_type_match": [1.0, 0.0],
             "locums_only": [0.0, 0.0],
             "geographic_preference_match": [1.0, 0.0],
-            "license_state_match": [1.0, 0.0],
+            "active_license_state_match": [1.0, 0.0],
             "distance_from_job_miles": [10.0, 20.0],
             "cv_recency": [1.0, 0.0],
             "backdoor_recent": [0.0, 0.0],
@@ -63,6 +68,11 @@ def make_feature_df():
             "order_daily_rate": [1000.0, 1000.0],
             "rate_vs_specialty_median": [1.0, 1.0],
             "rate_vs_historical_presents": [1.0, 1.0],
+            "order_duration_days": [30.0, 45.0],
+            "presented_short_duration_24m": [0.0, 0.0],
+            "presented_long_duration_24m": [0.0, 0.0],
+            "presented_outside_preferred_states_24m": [0.0, 0.0],
+            "sf_task_count_12m": [0.0, 0.0],
             "axuall_years_experience": [10.0, 5.0],
             "axuall_procedure_count_12m": [5.0, 2.0],
             "axuall_diagnosis_count_12m": [7.0, 1.0],
@@ -103,7 +113,7 @@ def test_build_shap_dispatch_payload_limits_top_k(scorer):
 
 def test_validate_ready_runs_basic_inference(tmp_path):
     contract_path = tmp_path / "feature_contract.json"
-    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_3.json").read_text(encoding="utf-8"), encoding="utf-8")
+    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_6.json").read_text(encoding="utf-8"), encoding="utf-8")
     model_path = tmp_path / "model.pkl"
     model_path.write_bytes(pickle.dumps(DummyModel()))
 
@@ -112,12 +122,12 @@ def test_validate_ready_runs_basic_inference(tmp_path):
         "feature_contract_path": contract_path,
     })
 
-    assert ModelScorer(settings).validate_ready() == "opm_lgbm_classifier_v1_3"
+    assert ModelScorer(settings).validate_ready() == "opm_lgbm_classifier_v1_6_2"
 
 
 def test_validate_ready_fails_on_invalid_model_output(tmp_path):
     contract_path = tmp_path / "feature_contract.json"
-    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_3.json").read_text(encoding="utf-8"), encoding="utf-8")
+    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_6.json").read_text(encoding="utf-8"), encoding="utf-8")
     model_path = tmp_path / "model.pkl"
     model_path.write_bytes(pickle.dumps(InvalidModel()))
 
@@ -132,7 +142,7 @@ def test_validate_ready_fails_on_invalid_model_output(tmp_path):
 
 def test_validate_ready_fails_when_model_missing(tmp_path):
     contract_path = tmp_path / "feature_contract.json"
-    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_3.json").read_text(encoding="utf-8"), encoding="utf-8")
+    contract_path.write_text(Path("C:/Users/shobh/Downloads/azure_lt/models/feature_contract_v1_6.json").read_text(encoding="utf-8"), encoding="utf-8")
 
     settings = get_settings().model_copy(update={
         "model_path": tmp_path / "missing.pkl",

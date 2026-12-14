@@ -11,6 +11,26 @@ sys.modules.setdefault("pyodbc", types.SimpleNamespace())
 from app.main import app
 import app.main as main_module
 from app.repository import HistoricalBundle
+from app.eligibility import create_candidate_pairs, create_provider_order_pairs
+
+
+def test_order_and_provider_pair_builders_share_contract():
+    order = pd.DataFrame([{
+        "OrderSalesforceId": "o1",
+        "EntryDate": "2026-01-01",
+        "order_Specialty__c": "Cardiology",
+    }])
+    provider = pd.DataFrame([{
+        "ProviderSalesforceId": "p1",
+        "clin_Provider_Level__c": "MD",
+    }])
+
+    order_first = create_candidate_pairs(order, provider)
+    provider_first = create_provider_order_pairs(provider, order)
+
+    assert set(order_first.columns) == set(provider_first.columns)
+    assert order_first.loc[0, "OrderSalesforceId"] == provider_first.loc[0, "OrderSalesforceId"]
+    assert order_first.loc[0, "ProviderSalesforceId"] == provider_first.loc[0, "ProviderSalesforceId"]
 
 
 class DummyRepository:
@@ -26,6 +46,7 @@ class DummyRepository:
         self.filter_audits_written = []
         self.feature_audit_rows_written = []
         self.shap_jobs_written = []
+        self.inference_results_written = []
 
     @classmethod
     def from_settings(cls, settings):
@@ -181,6 +202,23 @@ class DummyRepository:
     def write_shap_job(self, shap_rows):
         self.shap_jobs_written.append(list(shap_rows))
 
+    def write_inference_results(self, predictions_df, feature_df, shap_rows, feature_columns, **kwargs):
+        self.inference_results_written.append({
+            "predictions": predictions_df.copy(),
+            "features": feature_df.copy(),
+            "shap_rows": list(shap_rows),
+            "kwargs": kwargs,
+        })
+
+    def update_inference_result_payloads(self, predictions_df, feature_df, shap_rows, additional_attributes_df, feature_columns, **kwargs):
+        self.inference_results_written.append({
+            "predictions": predictions_df.copy(),
+            "features": feature_df.copy(),
+            "shap_rows": list(shap_rows),
+            "attributes": additional_attributes_df.copy(),
+            "kwargs": kwargs,
+        })
+
 
 class DummyScorer:
     def __init__(self, shap_enabled=False, shap_top_k=100):
@@ -327,9 +365,14 @@ def test_recommendations_flow_persists_outputs(monkeypatch, client):
     assert body["CandidateCount"] == 2
     assert [item["ProviderSalesforceId"] for item in body["Recommendations"]] == ["p1", "p2"]
     assert [item["ProviderRank"] for item in body["Recommendations"]] == [1, 2]
-    assert body["OutputPersistence"] == {"enabled": True, "status": "enabled"}
+    assert body["OutputPersistence"]["enabled"] is True
+    assert body["OutputPersistence"]["stage1_status"] == "READY_TOP_N"
+    assert body["OutputPersistence"]["stage1_prediction_rows"] == 2
     assert body["TimingSummary"]["output_persistence"] == "enabled"
-    assert repo.predictions_written[0]["ProviderRank"].tolist() == [1, 2]
+    assert len(repo.inference_results_written) == 2
+    assert repo.inference_results_written[0]["kwargs"]["shap_status"] == "PENDING"
+    assert repo.inference_results_written[1]["kwargs"]["candidate_count"] == 2
+    assert repo.inference_results_written[0]["predictions"]["ProviderRank"].tolist() == [1, 2]
     assert len(repo.timings_written[0]) > 0
     assert len(repo.filter_audits_written[0]) == 2
     assert len(repo.feature_audit_rows_written[0]) == 2
@@ -356,7 +399,9 @@ def test_failure_attempts_timing_and_filter_persistence(monkeypatch, client):
     patch_flow(monkeypatch, repo, DummyScorer())
     monkeypatch.setattr(main_module, "settings", main_module.settings.model_copy(update={"sql_write_enabled": True}))
     monkeypatch.setattr(main_module, "InferenceRepository", DummyRepository)
-    monkeypatch.setattr(main_module, "_persist_run_artifacts", lambda repository, **kwargs: (_ for _ in ()).throw(RuntimeError("late persistence failure")))
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("consolidated persistence failure")
+    repo.write_inference_results = fail_write
     monkeypatch.setattr(main_module, "_persist_failure_artifacts", lambda **kwargs: failure_calls.append(kwargs))
 
     response = client.post("/v1/orders/o1/recommendations", json={"persist_outputs": True})

@@ -65,6 +65,18 @@ class InferenceRepository:
         except Exception as error:
             return False, str(error)
 
+    def check_table_updatable(self, table_name: str) -> tuple[bool, str | None]:
+        try:
+            result = fetch_dataframe(
+                self.connection,
+                "SELECT HAS_PERMS_BY_NAME(?, 'OBJECT', 'UPDATE') AS CanUpdate",
+                [table_name],
+            )
+            allowed = bool(int(result.iloc[0]["CanUpdate"])) if not result.empty else False
+            return (True, None) if allowed else (False, "UPDATE permission denied")
+        except Exception as error:
+            return False, str(error)
+
     def validate_ready_tables(self) -> dict[str, list[dict]]:
         results = {"source": [], "mapping": [], "output": []}
         for category, table_names in (
@@ -86,6 +98,10 @@ class InferenceRepository:
                     writable, write_reason = self.check_table_insertable(table_name)
                     if not writable:
                         results[category].append({"table": table_name, "reason": write_reason})
+                    else:
+                        updatable, update_reason = self.check_table_updatable(table_name)
+                        if not updatable:
+                            results[category].append({"table": table_name, "reason": update_reason})
         return results
 
     def table_exists(self, table_name: str) -> bool:
@@ -170,7 +186,7 @@ class InferenceRepository:
         """
         return fetch_dataframe(self.connection, sql, [order_id])
 
-    def load_clinicians(self) -> pd.DataFrame:
+    def load_clinicians(self, provider_id: str | None = None) -> pd.DataFrame:
         columns = self._optional_columns(
             self.settings.contact_table,
             "Record_Type_Name__c",
@@ -179,6 +195,7 @@ class InferenceRepository:
             "NPI_Number__c",
             "Has_Had_LOQ__c",
         )
+        where_clause = "WHERE SalesforceId = ?" if provider_id else ""
         sql = f"""
         SELECT
             CAST(SalesforceId AS nvarchar(64)) AS ProviderSalesforceId,
@@ -207,6 +224,67 @@ class InferenceRepository:
             ProviderLevel AS clin_Provider_Level__c,
             ProviderTitle AS clin_Provider_Title__c
         FROM {self.settings.contact_table}
+        {where_clause}
+        """
+        return fetch_dataframe(self.connection, sql, [provider_id] if provider_id else None)
+
+    def load_clinician(self, provider_id: str) -> pd.DataFrame:
+        """Load one clinician using the explicit clinician projection."""
+        return self.load_clinicians(provider_id=str(provider_id))
+
+    def load_provider_orders(self, provider_df: pd.DataFrame | None = None) -> pd.DataFrame:
+        """Load the eligible order pool for Provider -> Order matching.
+
+        The order-level proposal keeps orders with OpenOrderRevenue > 1 or
+        ProbabilitytoFill = 0, and requires a valid primary work location.
+        Provider-specific level/title/specialty filtering is applied after
+        this projection.
+        """
+        columns = self._resolved_columns(
+            self.settings.order_table,
+            {
+                "shipping_state": ("Shipping_State__c", "ShippingState", "ShippingState__c"),
+                "start_date": ("StartDate", "Start__c", "Start_Date__c"),
+                "end_date": ("EndDate", "End__c", "End_Date__c"),
+                "daily_rate": ("DailyRate", "Daily_Rate__c", "DailyRate__c"),
+                "secondary_specialty": ("Secondary_Specialty__c", "SecondarySpecialty"),
+                "board_required": ("Board_Certification_Required__c", "BoardCertificationRequired"),
+                "open_revenue": ("OpenOrderRevenue", "Open_Order_Revenue__c"),
+                "fill_probability": ("ProbabilitytoFill", "Probability_to_Fill__c"),
+                "primary_work_location": ("PrimaryWorkLocationId", "Primary_Work_Location__c"),
+            },
+        )
+        required = ("open_revenue", "fill_probability", "primary_work_location")
+        if any(columns[name] == "NULL" for name in required):
+            raise ValueError("Order table is missing required reverse-match columns: " + ", ".join(required))
+        sql = f"""
+        SELECT
+            CAST(o.SalesforceId AS nvarchar(64)) AS OrderSalesforceId,
+            o.CreatedDate AS EntryDate,
+            o.AssignmentType AS order_Assignment_Type__c,
+            o.ShiftType AS order_Shift_Type__c,
+            o.LocationType AS order_Location_Type__c,
+            CAST({columns['shipping_state']} AS nvarchar(255)) AS order_Shipping_State__c,
+            COALESCE(CAST({columns['shipping_state']} AS nvarchar(255)), a.WorkState) AS order_account_ShippingState,
+            {columns['start_date']} AS order_Start__c,
+            {columns['end_date']} AS order_End__c,
+            TRY_CAST({columns['daily_rate']} AS float) AS order_Daily_Rate__c,
+            o.Specialty AS order_Specialty__c,
+            CAST({columns['secondary_specialty']} AS nvarchar(255)) AS order_Secondary_Specialty__c,
+            CAST({columns['board_required']} AS nvarchar(255)) AS order_Board_Certification_Required__c,
+            a.WorkLatitude AS order_account_ShippingLatitude,
+            a.WorkLongitude AS order_account_ShippingLongitude,
+            o.ProviderLevel AS order_Provider_Level__c,
+            o.TitleNew AS order_Provider_Title__c,
+            TRY_CAST({columns['open_revenue']} AS float) AS OpenOrderRevenue,
+            TRY_CAST({columns['fill_probability']} AS float) AS ProbabilitytoFill,
+            {columns['primary_work_location']} AS PrimaryWorkLocationId,
+            {columns['end_date']} AS EndDate
+        FROM {self.settings.order_table} o
+        JOIN {self.settings.account_table} a
+          ON {columns['primary_work_location']} = a.SalesforceId
+        WHERE TRY_CAST({columns['open_revenue']} AS float) > 1
+           OR TRY_CAST({columns['fill_probability']} AS float) = 0
         """
         return fetch_dataframe(self.connection, sql)
 
@@ -565,9 +643,17 @@ class InferenceRepository:
         if "CredentialingStatus" not in context:
             context["CredentialingStatus"] = None
         context["risk_decision"] = context["RiskDecision"].fillna("None")
-        approved_until = pd.to_datetime(context.get("ApprovedUntil"), errors="coerce")
+        # SQL datetime values are timezone-naive, while pandas' UTC helpers
+        # may produce timezone-aware timestamps. Normalize both sides before
+        # comparing credential expiry dates.
+        approved_until = pd.to_datetime(
+            context.get("ApprovedUntil"), errors="coerce", utc=True
+        ).dt.tz_localize(None)
         status = context.get("CredentialingStatus", pd.Series(index=context.index, dtype=object))
-        cutoff = pd.to_datetime(order_date) if order_date is not None else pd.Timestamp.utcnow()
+        cutoff = pd.to_datetime(order_date, errors="coerce", utc=True)
+        if cutoff is None or pd.isna(cutoff):
+            cutoff = pd.Timestamp.now(tz="UTC")
+        cutoff = cutoff.tz_localize(None)
         context["cred_status"] = "Not Credentialed"
         context.loc[context["ProviderSalesforceId"].notna() & approved_until.isna() & status.isna(), "cred_status"] = "Missing"
         context.loc[approved_until.notna() & (approved_until > cutoff), "cred_status"] = "Credentialed"
@@ -603,6 +689,36 @@ class InferenceRepository:
         frames["source_row_counts"] = source_row_counts
         return HistoricalBundle(**frames)
 
+    def load_provider_order_history(
+        self,
+        provider_id: str,
+        order_ids: list[str],
+        order_dates: list[object] | pd.Series,
+        npi: str | None = None,
+    ) -> HistoricalBundle:
+        """Load one provider's history once for a batch of candidate orders.
+
+        The source queries use the latest candidate order date as their upper
+        bound and return provider/order event keys.  The feature builder then
+        applies each candidate order's own cutoff and OrderSalesforceId.  This
+        avoids issuing one historical query per candidate order.
+        """
+        if not order_ids:
+            return HistoricalBundle(
+                licenses=pd.DataFrame(), training=pd.DataFrame(), procedures=pd.DataFrame(),
+                diagnosis=pd.DataFrame(), tasks=pd.DataFrame(), risk_reviews=pd.DataFrame(),
+                credentialing=pd.DataFrame(), presents=pd.DataFrame(), orders=pd.DataFrame(),
+                job_responses=pd.DataFrame(), sf_tasks=pd.DataFrame(), provider_context=pd.DataFrame(),
+            )
+        dates = pd.to_datetime(pd.Series(order_dates), errors="coerce", utc=True).dropna()
+        cutoff = dates.max() if not dates.empty else pd.Timestamp.utcnow()
+        return self.load_historical_bundle(
+            [str(provider_id)],
+            [str(npi)] if npi else [],
+            order_date=cutoff,
+            order_id=None,
+        )
+
     def _load_historical_orders(self, presents: pd.DataFrame, order_date=None) -> pd.DataFrame:
         """Load only Orders referenced by qualifying historical Presents."""
         empty_columns = ["Id", "Specialty__c", "CreatedDate", "StartDate", "EndDate", "ShippingState", "Daily_Rate__c"]
@@ -619,8 +735,12 @@ class InferenceRepository:
         eligible = presents.copy()
         present_date_col = next((column for column in ("PresentDate", "CreatedDate") if column in eligible.columns), None)
         if order_date is not None and present_date_col:
-            dates = pd.to_datetime(eligible[present_date_col], errors="coerce")
-            cutoff = pd.to_datetime(order_date, errors="coerce")
+            dates = pd.to_datetime(
+                eligible[present_date_col], errors="coerce", utc=True
+            ).dt.tz_localize(None)
+            cutoff = pd.to_datetime(order_date, errors="coerce", utc=True)
+            if cutoff is not None and not pd.isna(cutoff):
+                cutoff = cutoff.tz_localize(None)
             eligible = eligible.loc[dates.notna() & (dates < cutoff)]
 
         order_ids = (
@@ -681,6 +801,267 @@ class InferenceRepository:
             for row in predictions_df.itertuples(index=False)
         ]
         executemany(self.connection, sql, rows)
+
+    @staticmethod
+    def _json_default(value):
+        if isinstance(value, (pd.Timestamp,)):
+            return value.isoformat()
+        if hasattr(value, "item"):
+            return value.item()
+        return str(value)
+
+    @classmethod
+    def _json_value(cls, value):
+        if value is None or value is pd.NA:
+            return None
+        try:
+            missing = pd.isna(value)
+            if not hasattr(missing, "__len__") and bool(missing):
+                return None
+        except (TypeError, ValueError):
+            pass
+        if hasattr(value, "item"):
+            return value.item()
+        return value
+
+    @classmethod
+    def _feature_json_by_pair(
+        cls,
+        feature_df: pd.DataFrame,
+        feature_columns: list[str],
+    ) -> dict[tuple[str, str], str]:
+        if feature_df.empty:
+            return {}
+        available = [column for column in feature_columns if column in feature_df.columns]
+        result: dict[tuple[str, str], str] = {}
+        for row in feature_df[["OrderSalesforceId", "ProviderSalesforceId", *available]].itertuples(index=False, name=None):
+            pair_key = (str(row[0]), str(row[1]))
+            values = {
+                name: cls._json_value(value)
+                for name, value in zip(available, row[2:])
+            }
+            result[pair_key] = json.dumps(values, default=cls._json_default, allow_nan=False)
+        return result
+
+    @classmethod
+    def _shap_json_by_pair(cls, shap_rows: list[dict]) -> dict[tuple[str, str], str]:
+        grouped: dict[tuple[str, str], dict[str, object]] = {}
+        for row in shap_rows or []:
+            pair_key = (str(row["OrderSalesforceId"]), str(row["ProviderSalesforceId"]))
+            grouped.setdefault(pair_key, {})[str(row["FeatureName"])] = cls._json_value(row["ShapValue"])
+        return {
+            pair_key: json.dumps(values, default=cls._json_default, allow_nan=False)
+            for pair_key, values in grouped.items()
+        }
+
+    def write_inference_results(
+        self,
+        predictions_df: pd.DataFrame,
+        feature_df: pd.DataFrame,
+        shap_rows: list[dict],
+        feature_columns: list[str],
+        *,
+        result_status: str,
+        shap_status: str,
+        match_direction: str = "ORDER_TO_PROVIDER",
+        additional_attributes_df: pd.DataFrame | None = None,
+        candidate_count: int | None = None,
+    ) -> None:
+        """Write one consolidated row per provider/order pair."""
+        if predictions_df.empty:
+            return
+        feature_json = self._feature_json_by_pair(feature_df, feature_columns)
+        shap_json = self._shap_json_by_pair(shap_rows)
+        enrichment_json: dict[tuple[str, str], str] = {}
+        enrichment_status: dict[tuple[str, str], str] = {}
+        if additional_attributes_df is not None and not additional_attributes_df.empty:
+            for row in additional_attributes_df.itertuples(index=False):
+                key = (str(row.OrderSalesforceId), str(row.ProviderSalesforceId))
+                enrichment_json[key] = str(row.AdditionalAttributesJson)
+                enrichment_status[key] = str(getattr(row, "EnrichmentStatus", "COMPLETE"))
+        sql = f"""
+        INSERT INTO {self.settings.inference_results_table}
+        (
+            InferenceRunId, OrderSalesforceId, ProviderSalesforceId,
+            PredictionScore, ProviderRank, ModelFamily,
+            BusinessModelVersion, FeatureVersion, ScoredAtUtc,
+            FeatureValuesJson, ShapValuesJson, ResultStatus,
+            ShapStatus, MatchDirection, CreatedAtUtc, UpdatedAtUtc,
+            CandidateCount, AdditionalAttributesJson, EnrichmentStatus,
+            EnrichmentUpdatedAtUtc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), SYSUTCDATETIME(), ?, ?, ?, SYSUTCDATETIME())
+        """
+        rows = []
+        for row in predictions_df.itertuples(index=False):
+            provider_id = str(row.ProviderSalesforceId)
+            model_version = str(getattr(row, "ModelVersion", self.settings.model_version))
+            rows.append(
+                (
+                    str(row.InferenceRunId),
+                    str(row.OrderSalesforceId),
+                    provider_id,
+                    float(row.PredictionScore),
+                    int(row.ProviderRank),
+                    str(getattr(row, "ModelFamily", "opm_lightgbm")),
+                    model_version,
+                    str(getattr(row, "FeatureVersion", model_version)),
+                    getattr(row, "CreatedAtUtc", pd.Timestamp.utcnow().isoformat()),
+                    feature_json.get((str(row.OrderSalesforceId), provider_id), "{}"),
+                    shap_json.get((str(row.OrderSalesforceId), provider_id)),
+                    result_status,
+                    "COMPUTED" if (str(row.OrderSalesforceId), provider_id) in shap_json else shap_status,
+                    match_direction,
+                    candidate_count,
+                    enrichment_json.get((str(row.OrderSalesforceId), provider_id)),
+                    enrichment_status.get((str(row.OrderSalesforceId), provider_id), "PENDING"),
+                )
+            )
+        existing_keys: set[tuple[str, str, str]] = set()
+        order_provider_keys = [(row[0], row[1], row[2]) for row in rows]
+        if order_provider_keys:
+            existing = fetch_dataframe(
+                self.connection,
+                f"""
+                SELECT InferenceRunId, OrderSalesforceId, ProviderSalesforceId
+                FROM {self.settings.inference_results_table}
+                WHERE InferenceRunId = ?
+                  AND ProviderSalesforceId IN
+                  (
+                      SELECT [value]
+                      FROM OPENJSON(CAST(? AS nvarchar(max)))
+                  )
+                """,
+                [rows[0][0], json.dumps([row[2] for row in rows])],
+            )
+            if not existing.empty:
+                existing_keys = {
+                    (str(row.InferenceRunId), str(row.OrderSalesforceId), str(row.ProviderSalesforceId))
+                    for row in existing.itertuples(index=False)
+                }
+
+        insert_rows = [row for row in rows if (row[0], row[1], row[2]) not in existing_keys]
+        update_rows = [
+            (
+                row[1], row[3], row[4], row[5], row[6], row[7], row[8],
+                 row[9], row[10], row[11], row[12], row[13], row[14], row[15], row[16], row[0], row[1], row[2],
+            )
+            for row in rows
+            if (row[0], row[1], row[2]) in existing_keys
+        ]
+        if insert_rows:
+            executemany(self.connection, sql, insert_rows, fast=True)
+        if update_rows:
+            update_sql = f"""
+            UPDATE {self.settings.inference_results_table}
+            SET OrderSalesforceId = ?,
+                PredictionScore = ?,
+                ProviderRank = ?,
+                ModelFamily = ?,
+                BusinessModelVersion = ?,
+                FeatureVersion = ?,
+                ScoredAtUtc = ?,
+                FeatureValuesJson = ?,
+                ShapValuesJson = ?,
+                ResultStatus = ?,
+                ShapStatus = ?,
+                MatchDirection = ?,
+                CandidateCount = ?,
+                AdditionalAttributesJson = ?,
+                EnrichmentStatus = ?,
+                EnrichmentUpdatedAtUtc = SYSUTCDATETIME(),
+                UpdatedAtUtc = SYSUTCDATETIME()
+            WHERE InferenceRunId = ?
+              AND OrderSalesforceId = ?
+              AND ProviderSalesforceId = ?
+            """
+            executemany(self.connection, update_sql, update_rows, fast=True)
+
+    def update_inference_enrichment(
+        self,
+        inference_run_id: str,
+        attributes_df: pd.DataFrame,
+        candidate_count: int,
+    ) -> None:
+        """Bulk-update enrichment JSON for an inference run in one transaction."""
+        if attributes_df.empty:
+            return
+        sql = f"""
+        UPDATE {self.settings.inference_results_table}
+        SET CandidateCount = ?,
+            AdditionalAttributesJson = ?,
+            EnrichmentStatus = ?,
+            EnrichmentUpdatedAtUtc = SYSUTCDATETIME(),
+            UpdatedAtUtc = SYSUTCDATETIME()
+        WHERE InferenceRunId = ?
+          AND OrderSalesforceId = ?
+          AND ProviderSalesforceId = ?
+        """
+        rows = [
+            (
+                int(candidate_count),
+                str(row.AdditionalAttributesJson),
+                str(getattr(row, "EnrichmentStatus", "COMPLETE")),
+                str(inference_run_id),
+                str(row.OrderSalesforceId),
+                str(row.ProviderSalesforceId),
+            )
+            for row in attributes_df.itertuples(index=False)
+        ]
+        executemany(self.connection, sql, rows, fast=True)
+
+    def update_inference_result_payloads(
+        self,
+        predictions_df: pd.DataFrame,
+        feature_df: pd.DataFrame,
+        shap_rows: list[dict],
+        additional_attributes_df: pd.DataFrame,
+        feature_columns: list[str],
+        *,
+        candidate_count: int,
+    ) -> None:
+        """Bulk-update SHAP/enrichment payloads after base rows exist."""
+        if predictions_df.empty:
+            return
+        feature_json = self._feature_json_by_pair(feature_df, feature_columns)
+        shap_json = self._shap_json_by_pair(shap_rows)
+        attrs_json = {}
+        if additional_attributes_df is not None and not additional_attributes_df.empty:
+            attrs_json = {
+                (str(row.OrderSalesforceId), str(row.ProviderSalesforceId)): str(row.AdditionalAttributesJson)
+                for row in additional_attributes_df.itertuples(index=False)
+            }
+        sql = f"""
+        UPDATE {self.settings.inference_results_table}
+        SET FeatureValuesJson = ?,
+            ShapValuesJson = ?,
+            ShapStatus = ?,
+            CandidateCount = ?,
+            AdditionalAttributesJson = ?,
+            EnrichmentStatus = ?,
+            EnrichmentUpdatedAtUtc = SYSUTCDATETIME(),
+            UpdatedAtUtc = SYSUTCDATETIME()
+        WHERE InferenceRunId = ?
+          AND OrderSalesforceId = ?
+          AND ProviderSalesforceId = ?
+        """
+        rows = []
+        for row in predictions_df.itertuples(index=False):
+            key = (str(row.OrderSalesforceId), str(row.ProviderSalesforceId))
+            rows.append(
+                (
+                    feature_json.get(key, "{}"),
+                    shap_json.get(key),
+                    "COMPUTED" if key in shap_json else "PENDING",
+                    int(candidate_count),
+                    attrs_json.get(key),
+                    "COMPLETE" if key in attrs_json else "PENDING",
+                    str(row.InferenceRunId),
+                    key[0],
+                    key[1],
+                )
+            )
+        executemany(self.connection, sql, rows, fast=True)
 
     def write_timings(self, timing_rows: list[dict]) -> None:
         if not timing_rows:

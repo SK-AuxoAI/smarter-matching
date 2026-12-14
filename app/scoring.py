@@ -87,7 +87,7 @@ class ModelScorer:
         feature_completeness_by_provider: dict[str, str],
     ) -> pd.DataFrame:
         artifacts = self.load()
-        X, model_version, _ = self.prepare_matrix(feature_df)
+        X, model_version, feature_version = self.prepare_matrix(feature_df)
         best_iteration = artifacts.contract.get("best_iteration")
         if best_iteration:
             probabilities = artifacts.model.predict_proba(X, num_iteration=int(best_iteration))
@@ -103,7 +103,9 @@ class ModelScorer:
         result["InferenceRunId"] = feature_df["InferenceRunId"]
         result["PredictionScore"] = probabilities.astype(float)
         result["ProviderRank"] = result["PredictionScore"].rank(ascending=False, method="min").astype(int)
+        result["ModelFamily"] = artifacts.contract.get("model_family", "opm_lightgbm")
         result["ModelVersion"] = model_version
+        result["FeatureVersion"] = feature_version
         result["FeatureCompleteness"] = result["ProviderSalesforceId"].astype(str).map(lambda provider_id: feature_completeness_by_provider.get(provider_id, self.settings.feature_completeness_mode))
         result["MissingFeatures"] = result["ProviderSalesforceId"].astype(str).map(lambda provider_id: missing_features_by_provider.get(provider_id, []))
         result["CreatedAtUtc"] = datetime.now(timezone.utc).isoformat()
@@ -123,9 +125,12 @@ class ModelScorer:
         if top_k == 0:
             return None
         top_predictions = predictions_df.nsmallest(top_k, columns=["ProviderRank"]).copy()
+        join_keys = ["ProviderSalesforceId"]
+        if "OrderSalesforceId" in feature_df.columns and "OrderSalesforceId" in top_predictions.columns:
+            join_keys.append("OrderSalesforceId")
         top_features = feature_df.merge(
-            top_predictions[["ProviderSalesforceId", "ProviderRank"]],
-            on="ProviderSalesforceId",
+            top_predictions[join_keys + ["ProviderRank"]],
+            on=join_keys,
             how="inner",
         )
         if top_features.empty:
@@ -158,7 +163,7 @@ class ModelScorer:
                 shap_rows.append(
                     {
                         "InferenceRunId": payload.inference_run_id,
-                        "OrderSalesforceId": payload.order_id,
+                        "OrderSalesforceId": str(row.get("OrderSalesforceId", payload.order_id)),
                         "ProviderSalesforceId": provider_id,
                         "FeatureName": feature_name,
                         "ShapValue": float(shap_values.get(feature_name, 0.0)),

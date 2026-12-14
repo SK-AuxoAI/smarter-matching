@@ -79,3 +79,21 @@ def create_candidate_pairs(order_df: pd.DataFrame, clinicians_df: pd.DataFrame) 
         candidates[key] = value
     candidates["is_presented"] = False
     return candidates
+
+
+def create_provider_order_pairs(provider_df: pd.DataFrame, orders_df: pd.DataFrame) -> pd.DataFrame:
+    """Create the canonical pair frame for Provider -> Order matching.
+
+    The resulting columns intentionally follow the same contract as
+    ``create_candidate_pairs``: one row per order/provider pair with the
+    order columns and clinician columns available to the shared feature
+    builder.
+    """
+    if provider_df.empty or orders_df.empty:
+        return pd.DataFrame(columns=list(orders_df.columns) + list(provider_df.columns))
+    provider = provider_df.iloc[0].to_dict()
+    pairs = orders_df.copy()
+    for key, value in provider.items():
+        pairs[key] = value
+    pairs["is_presented"] = False
+    return pairs
