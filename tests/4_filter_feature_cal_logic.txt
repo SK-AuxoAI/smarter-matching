@@ -915,6 +915,108 @@ Left-join order details to Present history
 Compute the same features and null behavior
 This should reduce data transfer and avoid scanning the entire dbo.[Order] table without changing the feature definitions.
 
+#############
+sql query:
+The multi-table SQL queries are in [app/repository.py](C:/Users/shobh/Downloads/azure_lt/app/repository.py).
+1. Order + Account join
+load_order() at lines 131–154:
+FROM dbo.[Order] o
+LEFT JOIN dbo.Account a
+    ON a.SalesforceId = o.PrimaryWorkLocationId
+WHERE o.SalesforceId = ?
+This loads the requested order and its work-location/account data.
+
+See [repository.py (line 131)](C:/Users/shobh/Downloads/azure_lt/app/repository.py:131).
+2. Clinician + ProviderSpecialty + SpecialtyCrosswalk join
+load_filtered_clinicians() at lines 260–343:
+WITH SpecialtyMatches AS
+(
+    SELECT
+        ps.ProviderSalesforceId,
+        MAX(TRY_CAST(cw.specialty_match_tier AS float))
+            AS specialty_match_tier
+    FROM dbo.ProviderSpecialty ps
+    JOIN order_provider_match.opm_specialty_crosswalk cw
+        ON ...
+    WHERE cw.is_active = 1
+      AND specialty_match_tier >= ?
+    GROUP BY ps.ProviderSalesforceId
+),
+EligibleProviders AS
+(
+    SELECT ...
+    FROM dbo.Clinician c
+    WHERE ...
+)
+SELECT ...
+FROM EligibleProviders c
+JOIN SpecialtyMatches sm
+    ON sm.ProviderSalesforceId = c.SalesforceId;
+This is the main SQL candidate-generation query. It combines:
+dbo.Clinician
+dbo.ProviderSpecialty
+order_provider_match.opm_specialty_crosswalk
+It applies provider/contact filters, provider level/title filters, practicing preference, and specialty tier filtering.
+
+See [repository.py (line 260)](C:/Users/shobh/Downloads/azure_lt/app/repository.py:260).
+3. Historical source queries
+The historical sources are currently loaded as separate parallel SQL queries inside load_historical_bundle():
+RiskReview
+Credentialing
+BackdoorNotes
+Task
+Axuall licenses
+Axuall training
+Axuall procedures
+Present
+JobResponse
+Examples are at [repository.py (line 392)](C:/Users/shobh/Downloads/azure_lt/app/repository.py:392).
+
+These queries use provider-ID filters such as:
+WHERE ProviderSalesforceId IN
+(
+    SELECT [value]
+    FROM OPENJSON(CAST(? AS nvarchar(max)))
+)
+They are then merged into provider_context in Python using indexed joins:
+
+See [repository.py (line 451)](C:/Users/shobh/Downloads/azure_lt/app/repository.py:451).
+4. Historical Order loading
+Historical orders are loaded separately by extracting PresentOrderId values from historical Present rows and querying only those order IDs.
+
+See _load_historical_orders() at [repository.py (line 521)](C:/Users/shobh/Downloads/azure_lt/app/repository.py:521).
+
+This is intentionally not a full historical Order table load.
+Summary
+Current multi-table SQL joins:
+Order + Account
+Clinician + ProviderSpecialty + SpecialtyCrosswalk
+Current historical strategy:
+Separate filtered queries in parallel
+Then indexed Python joins into provider_context
+The historical tables are not currently combined into one large SQL join because the earlier combined provider-context query was slower in Azure.
+
+    
+What requires the DBA
+Ask the DBA to:
+1. Create provider/date indexes.
+2. Run execution-plan and STATISTICS IO/TIME analysis.
+3. Confirm provider-ID column data types.
+4. Create a table-valued parameter type if the team approves that design.
+5. Create permanent precomputed aggregate tables.
+The best production design is usually:
+temporary provider-ID table: immediate code-only improvement
+indexes: DBA improvement
+table-valued parameter: DBA-supported improvement
+ProviderHistoryAggregate: largest long-term improvement
+| Optimization | Can we do it now? | Permission required |
+|---|---|---|
+| Add indexes | No, normally DBA action | `ALTER` on each table or DBA-controlled index creation |
+| `SET STATISTICS IO/TIME ON` | Yes, for query testing | Usually existing query permissions are sufficient |
+| View actual execution plan | Usually DBA or elevated SQL permission | `SHOWPLAN` database permission may be required |
+| Temporary provider-ID table | Yes, without permanent schema changes | `CREATE TABLE` in `tempdb`, normally available |
+| Table-valued parameter | No, requires DBA setup | DBA must create a user-defined table type |
+| Precomputed aggregate tables | No, requires DBA table creation | `CREATE TABLE`, then application/job `INSERT/UPDATE` |
 
 ################
 
@@ -1036,41 +1138,495 @@ TO [id-scoring-uat-eastus2-001];
 This keeps inference read-only against the precomputed tables and separates refresh permissions from API permissions.
 
 ##############################
-    
+This output confirms that you are currently using UAT only, not production.
+Azure environment
+Subscription:  LTN NonProduction
+Subscription ID: 20a47473-c233-4f07-b8e4-998b5f967c59
+Container App: ca-scoring-uat-eastus2-001
+Resource group: rg-model-uat-eastus2-001
+Revision: ca-scoring-uat-eastus2-001--0000029
+Image: opm-inference:v1.6.2-timing-fix-20261209-165717
+Region: East US 2
+Managed identity
+The Container App uses the expected user-assigned identity:
+Name: id-scoring-uat-eastus2-001
+Client ID: 36297353-9c56-4f74-9f15-5fd60f078d2c
+Principal ID: 367c3e39-34bd-4afc-ab8c-e2bced20f697
+The environment variable confirms the application is configured to use it:
+AZURE_CLIENT_ID configured: True
+AZURE_TENANT_ID being absent is not necessarily a problem. Managed identity authentication can obtain its token through the Azure Container Apps identity endpoint.
+SQL environment
+The Container App is connected to:
+Server: east-uat-datalake-sql.database.windows.net
+Database: DataLake
+Therefore, all current inference tests are against the UAT SQL database.
+Container configuration
+CPU:              1 vCPU
+Memory:           2 GiB
+Min replicas:     1
+Max replicas:     2
+Top-N persistence: 200
+Batch size:        5000
+SHAP enabled:      true
+Remaining SHAP:   true
+Async Stage 2:     true
+Important conclusion
+Nothing in this output confirms production access. It confirms:
+UAT Azure Container App access: confirmed
+UAT SQL access: confirmed
+Production Azure access: not confirmed
+Production SQL access: not confirmed
+To test production, the client must provide the production subscription/resource group, production Container App name, production managed identity, and production SQL server/database. You should not point this UAT Container App at production SQL without explicit approval and a separate production configuration.
+Work locallyLocal
+
+########
+1. Your current SQL permissions
+Your previous SQL results show:
+Database: DataLake
+SQL user: shobhan.kumar@locumtenens.com
+
+
+| Permission | Status |
+|---|---:|
+| Connect to database | Granted |
+| `CREATE TABLE` at database level | Granted |
+| `ALTER` on `scoring` schema | Not granted |
+| `ALTER` on existing tables | Not confirmed/granted |
+| Existing output tables `SELECT` | Granted |
+| Existing output tables `INSERT` | Granted |
+| Existing output tables `UPDATE` | Granted |
+| `scoring.InferenceResults` | Does not exist |
+
+
+You can read and write the existing tables:
+scoring.InferencePredictions
+scoring.InferenceShapValues
+scoring.InferenceTiming
+
+
+You cannot currently create or alter objects inside the scoring schema because:
+ALTER on scoring schema = 0
+
+>To alter an existing table, you need:
+
+GRANT ALTER
+ON OBJECT::scoring.InferencePredictions
+TO [your-database-user];
+
+
+>To create scoring.InferenceResults yourself, you need:
+GRANT ALTER
+ON SCHEMA::scoring
+TO [your-database-user];
+
+GRANT CREATE TABLE
+TO [your-database-user];
+
+
+You already have CREATE TABLE, but you are missing ALTER on the scoring schema.
+
+
+2. Azure Container App permissions
+The Container App’s managed identity is:
+
+id-scoring-uat-eastus2-001
+Client ID:    36297353-9c56-4f74-9f15-5fd60f078d2c
+Principal ID: 367c3e39-34bd-4afc-ab8c-e2bced20f697
 
 
 
+>For normal inference operation, the identity should receive:
+
+GRANT SELECT, INSERT, UPDATE
+ON OBJECT::scoring.InferenceResults
+TO [id-scoring-uat-eastus2-001];
 
 
+This allows the service to:
+- read results;
+- insert Stage 1 and Stage 2 rows;
+- update SHAP status;
+- update result status;
+- retry failed rows.
+The identity does not need CREATE TABLE, ALTER, or db_ddladmin for normal runtime operation.
 
+>If you want the Container App itself to create or alter tables, it would additionally need:
+GRANT CREATE TABLE
+TO [id-scoring-uat-eastus2-001];
 
+GRANT ALTER
+ON SCHEMA::scoring
+TO [id-scoring-uat-eastus2-001];
+That is not recommended for production. The DBA or migration identity should create and alter schemas/tables.
+What is already proven
+The Azure Container App has successfully read source data and written to the existing inference tables. Therefore, the current UAT read/write path is working.
 
+What is not yet proven:
+scoring.InferenceResults exists
+Azure identity can SELECT it
+Azure identity can INSERT it
+Azure identity can UPDATE it
 
+#####################
 
+1. Current UAT access
+My current SQL access is:
+Database: DataLake
+Server: east-uat-datalake-sql.database.windows.net
+I currently have:
+CONNECT to DataLake
+CREATE TABLE at database level
+SELECT, INSERT, UPDATE on existing inference output tables
+I do not currently have:
+ALTER on the scoring schema
+ALTER on existing tables
+Therefore, although I have database-level CREATE TABLE, I cannot create scoring.InferenceResults inside the existing scoring schema without DBA assistance.
 
+Please either:
+- create the table and index for me; or
+- grant my SQL user ALTER on the scoring schema.
+The preferred production approach is for the DBA/migration identity to create the table and keep runtime DDL permissions restricted.
+2. Consolidated inference output table
+Please create this table in both UAT and Production:
+scoring.InferenceResults
+It is required so the API and client UI can consume one complete result row per provider containing:
+InferenceRunId
+OrderSalesforceId
+ProviderSalesforceId
+PredictionScore
+ProviderRank
+ModelFamily
+BusinessModelVersion
+FeatureVersion
+ScoredAtUtc
+FeatureValuesJson
+ShapValuesJson
+ResultStatus
+ShapStatus
+CreatedAtUtc
+The table should include:
+UNIQUE (InferenceRunId, ProviderSalesforceId)
+INDEX (InferenceRunId, ResultStatus, ProviderRank)
+FeatureValuesJson must contain all finalized model features. ShapValuesJson must contain all SHAP values for the provider.
 
+The service will:
+- write the top 200 prediction, feature, and SHAP results immediately;
+- write ranks 201 onward asynchronously in batches of approximately 5,000;
+- use ShapStatus = 'PENDING' until SHAP is available;
+- update to ShapStatus = 'COMPUTED' after SHAP persistence;
+- update ResultStatus when each batch completes.
+3. Azure Container App managed identity
+The current UAT Container App is:
+Container App: ca-scoring-uat-eastus2-001
+Resource group: rg-model-uat-eastus2-001
+Subscription: LTN NonProduction
+Its user-assigned managed identity is:
+Display name: id-scoring-uat-eastus2-001
+Client ID:     36297353-9c56-4f74-9f15-5fd60f078d2c
+Principal ID:  367c3e39-34bd-4afc-ab8c-e2bced20f697
+Please ensure this identity exists as a contained database user in UAT and grant:
+GRANT SELECT, INSERT, UPDATE
+ON OBJECT::scoring.InferenceResults
+TO [id-scoring-uat-eastus2-001];
+These permissions are required for:
+- SELECT: validation and API/consumer reads;
+- INSERT: Stage 1 and Stage 2 result writes;
+- UPDATE: SHAP status, result status, retry, and completion updates.
+The runtime identity does not need CREATE TABLE, ALTER, or db_ddladmin.
+4. Required source-table read access
+The Container App identity must have SELECT access to all source and mapping tables used by inference:
+dbo.Account
+dbo.[Order]
+dbo.Clinician
+dbo.ProviderSpecialty
+dbo.Present
+dbo.JobResponse
+dbo.Task
+dbo.BackdoorNotes
+dbo.RiskReview
+dbo.Credentialing
 
+axuall.clinician_state_licenses
+axuall.clinician_training
+axuall.clinician_procedures
+axuall.clinician_diagnoses
 
+order_provider_match.opm_specialty_crosswalk
+order_provider_match.opm_assignment_type_token_mapping
+order_provider_match.opm_shift_type_token_mapping
+order_provider_match.opm_location_type_token_mapping
+These tables provide order data, clinician eligibility, specialty matching, licenses, credentialing, risk, historical activity, and feature inputs.
+5. Existing UAT output tables
+The existing tables are:
+scoring.InferencePredictions
+scoring.InferenceShapValues
+scoring.InferenceTiming
+My SQL user currently has SELECT, INSERT, and UPDATE on these tables, and the Container App has successfully written inference results to them.
 
+These tables can be retained temporarily for validation while scoring.InferenceResults becomes the consumer-facing table.
+6. Production access and configuration
+I currently have verified access to UAT only. Please provide the following production details:
+Production Azure subscription ID and name
+Production resource group
+Production Container App name
+Production Container App managed identity
+Production SQL server FQDN
+Production database name
+Production SQL managed identity user name
+Please also grant the production Container App identity:
+SELECT on all required source and mapping tables
+SELECT, INSERT, UPDATE on scoring.InferenceResults
+Finally, please confirm that the UAT and Production Container Apps can reach their respective SQL servers over port 1433 through the approved network path, private endpoint, VNet integration, or firewall configuration.
 
+Once the table exists and the managed identity grants are applied, we can update and validate the consolidated persistence logic in UAT before promoting it to Production
 
+###################################
+Recommended implementation plan
+Phase 0 — Establish a reliable baseline
+Before changing behavior, record p50/p95 for at least 20–30 requests:
+clinician_load
+account_context_load
+feature_preparation
+model_inference
+shap_computation
+inference_results_persistence
+total_request_time
+Also record:
+- candidate count;
+- SQL server/database SKU;
+- Container App CPU/memory/replica count;
+- whether Stage 2 is running concurrently.
+Use the slowest historical query, not just the average, for capacity planning.
+Phase 1 — Low-risk application optimizations
+Implement first because they do not change scoring semantics:
+- Cache specialty crosswalks and static mappings with a TTL.
+- Keep the model loaded once per process.
+- Use SQL connection pooling.
+- Avoid repeated date parsing and token normalization.
+- Reuse the feature matrix for scoring and SHAP.
+- Keep the existing parallel historical-query limit bounded.
+Expected improvement: approximately 0.5–2 seconds.
+Phase 2 — Provider snapshot table
+Ask the DBA to create an indexed table such as:
+scoring.ProviderFeatureSnapshot
+It should contain:
+ProviderSalesforceId
+NormalizedProviderLevel
+NormalizedProviderTitle
+Eligibility flags
+Specialties
+License-state summary
+Geographic preferences
+Latitude
+Longitude
+Credential status
+Stable assignment/shift/location fields
+SnapshotAtUtc
+Required indexes:
+ProviderSalesforceId
+ProviderSalesforceId + eligibility fields
+Refresh it through an hourly or near-real-time job, depending on business freshness requirements.
 
+The inference service should initially support a feature flag:
+USE_PROVIDER_SNAPSHOT=false
+Then compare old and snapshot reads before switching to:
+USE_PROVIDER_SNAPSHOT=true
+Expected improvement: approximately 1–3 seconds and lower SQL load.
+Phase 3 — Historical aggregate table
+Create:
+scoring.ProviderHistoryAggregate
+Include order-date-safe fields such as:
+ProviderSalesforceId
+PresentHistory
+JobResponse
+BackdoorRecent
+RiskDecision
+CredentialStatus
+LicenseStateSummary
+ProcedureCount12m
+TrainingYears
+TaskCount12m
+EffectiveDate
+SnapshotAtUtc
+Important: values must be calculated as of the order/query date. Do not use future events, or the model can suffer from data leakage.
 
+The live request should perform one indexed lookup instead of querying Tasks, Presents, RiskReview, Credentialing, Licenses, Training, Procedures, and related history tables independently.
 
+Expected improvement: approximately 1–2 seconds, with larger gains for slow requests.
+Phase 4 — Shadow validation
+For a controlled UAT period, load both:
+legacy live context
+snapshot context
+Compare:
+- all 25 feature values;
+- prediction scores;
+- provider ranks;
+- SHAP values;
+- null/default behavior;
+- active-license and credential expiry logic.
+Only enable snapshot mode after scores and ranks match within an agreed tolerance.
+Phase 5 — Feature computation
+After snapshot adoption:
+- normalize strings once;
+- replace row-wise .apply(axis=1) where possible;
+- vectorize distance calculations;
+- parse dates once;
+- avoid SQL → pandas → pandas conversions;
+- construct one reusable feature matrix.
+Target:
+feature_preparation < 1 second
+Phase 6 — SHAP and response policy
+SHAP currently costs approximately 4–5 seconds. There are two valid operating modes:
+Mode	Behavior
+Complete response	Wait for SHAP and enrichment before returning; roughly 10–15 seconds after snapshot optimization
+Fast response	Return scores/features immediately with ShapStatus=PENDING; compute SHAP asynchronously
+If the client requires SHAP in the immediate response, SHAP remains on the critical path. Persistence parallelization alone will not remove that cost.
+Phase 7 — Persistence stability
+Investigate the occasional 5–6 second persistence outlier using:
+- SQL blocking and lock waits;
+- actual execution plans;
+- indexes on the composite lookup key;
+- batch size;
+- transaction duration;
+- connection-pool pressure;
+- concurrent Stage 2 writes.
+The consolidated table should have efficient access for:
+InferenceRunId
+OrderSalesforceId
+ProviderSalesforceId
+Keep Stage 2 writes bounded so they cannot starve interactive requests.
+Realistic latency target
+After snapshots, caching, and vectorization:
+Clinician load:          <0.5 sec
+History context:         <0.3–0.7 sec
+Feature preparation:     <1 sec
+Model scoring:           ~2–3 sec
+SHAP:                    ~4–5 sec if synchronous
+Persistence/enrichment:  ~1–2 sec
+Expected complete-response latency:
+Approximately 9–13 seconds
+With asynchronous SHAP and enrichment:
+Approximately 4–8 seconds for the initial response
+The recommended order is:
+Baseline
+→ cache/static-data improvements
+→ provider snapshot
+→ history aggregate
+→ shadow comparison
+→ vectorized features
+→ persistence tuning
+→ optional asynchronous SHAP
+The snapshot and aggregate tables require DBA/data-engineering support. The cache, feature-vector, orchestration, and persistence changes can be implemented in the service.
 
+{           
+  "containers": [
+    {
+      "cpu": 8,
+      "ephemeralStorage": "312Gi",
+      "memory": "16Gi"
+    }
+  ],
+  "scale": {
+    "cooldownPeriod": 300,
+    "maxReplicas": 1,
+    "minReplicas": 1,
+    "pollingInterval": 30,
+    "rules": null
+  }
+}
+This changes the capacity assessment significantly. The current UAT Container App has:
+CPU:              8 cores
+Memory:           16 GiB
+Ephemeral storage: 312 GiB
+Min replicas:     1
+Max replicas:     1
+Autoscaling:      disabled
+Implications
+The 16 GiB memory is sufficient for an in-process provider snapshot, mappings, and model cache. However:
+- Only one replica is running.
+- All recruiters share the same process and CPU.
+- A slow request or Stage 2 workload can affect other requests.
+- There is no high availability or automatic scale-out.
+- The main bottleneck remains SQL and historical context, not memory.
+The snapshot cache should still be bounded and TTL-based. Do not cache unlimited order-specific data.
+Revised optimization plan
+1. Load the model, provider snapshot, specialty mappings, and static reference data during application startup.
+2. Keep provider snapshot and mappings in process memory with a refresh TTL.
+3. Limit simultaneous inference requests with a bounded semaphore.
+4. Limit historical SQL workers per request; six workers multiplied by many concurrent requests could overload Azure SQL.
+5. Separate or throttle Stage 2 background processing so it cannot starve interactive requests.
+6. Cap native numerical-library threads to avoid CPU oversubscription:
+OMP_NUM_THREADS=4
+OPENBLAS_NUM_THREADS=4
+MKL_NUM_THREADS=4
+The exact values should be load-tested.
+Production scaling recommendation
+For 30–40 concurrent recruiters, one replica is not sufficient as a production target. Request a load test and consider:
+minReplicas: 2
+maxReplicas: 3–5
+with an HTTP-concurrency or CPU-based scaling rule. The final number depends on:
+- Azure SQL capacity and connection limits;
+- whether SHAP is synchronous;
+- Stage 2 workload;
+- measured requests per second;
+- acceptable response latency.
+The current 8 CPU/16 GiB replica is a strong single-instance test configuration, but the maxReplicas: 1 setting is the immediate scalability limitation.
 
+The increased CPU and memory may reduce model, SHAP, and feature-processing time. It will not automatically reduce SQL query latency.
+Immediate code priorities
+Priority	Action
+1	Run the same test orders on the 8-vCPU/16-GiB configuration and compare p50/p95 latency
+2	Cache the model, mappings, and bounded provider snapshot at process level
+3	Add timing for every historical SQL query inside account_context_load
+4	Reduce repeated clinician and history reads through snapshot/aggregate tables
+5	Keep Stage 2 processing throttled so it cannot compete with interactive requests
+6	Use a bounded request semaphore to prevent CPU and SQL overload
+7	Benchmark numerical-library threads, for example 2, 4, and 8 threads
+Do not increase historical SQL workers blindly. Six workers per request multiplied across concurrent requests can overload Azure SQL.
+Important limitation
+With:
+minReplicas = 1
+maxReplicas = 1
+all recruiters share one Container App replica. A slow inference request or Stage 2 workload can affect other requests.
 
+For production load testing, request:
+minReplicas = 2
+maxReplicas = 3–5
+with CPU-based or HTTP-concurrency-based scaling. The final values should be decided after testing 5, 10, 20, and 30 concurrent requests.
+Latency expectation
+With snapshot tables, caching, and vectorized features:
+Mode	Expected response
+Synchronous SHAP and enrichment	Approximately 9–13 seconds
+SHAP/enrichment processed asynchronously	Approximately 4–8 seconds
+This is the correct next-step plan. The 8-vCPU/16-GiB configuration should be benchmarked before making further infrastructure changes.
 
+Use two benchmark modes:
+Test	Purpose
+persist_outputs=false	Measures synchronous inference cost
+persist_outputs=true	Measures SQL persistence and Stage 2 contention
+For each concurrency level—5, 10, 20, and 30—record:
+p50 total latency
+p95 total latency
+p95 clinician_load
+p95 account_context_load
+p95 feature_preparation
+p95 model_inference
+p95 shap_computation
+p95 persistence
+HTTP error/timeout rate
+CPU and memory utilization
+Azure SQL CPU, workers, and connection usage
+Run separate cold-start and warm-cache tests. Do not mix them.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The implementation priorities should be:
+1. Add process-level caching for the model, mappings, and bounded provider snapshot.
+2. Add individual timings for every historical query.
+3. Add a request semaphore to protect the single replica.
+4. Throttle Stage 2 independently from interactive requests.
+5. Test numerical-library thread counts of 2, 4, and 8.
+6. Move to provider and history snapshot tables after feature-parity validation.
+7. Configure minReplicas=2 and maxReplicas=3–5 only after the load test confirms SQL can support it.
+The expected latency targets are reasonable:
+Synchronous SHAP/enrichment:       approximately 9–13 seconds
+Asynchronous SHAP/enrichment:      approximately 4–8 seconds
+These are targets, not guarantees. SQL query latency and Azure SQL capacity will determine whether they are achievable.
