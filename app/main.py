@@ -6,6 +6,7 @@ import uuid
 import time
 import json
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -32,7 +33,18 @@ settings = get_settings()
 app = FastAPI(title=settings.app_name)
 scorer = ModelScorer(settings)
 logger = logging.getLogger(__name__)
-_persistence_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="inference-persist")
+# Keep interactive Stage 1 base writes independent from the potentially large
+# Stage 2 workload.  Stage 2 is deliberately single-flight so it cannot create
+# a second wave of concurrent SQL writes against InferenceResults.
+_base_persistence_executor = ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="inference-base-persist",
+)
+_stage2_persistence_executor = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="inference-stage2-persist",
+)
+_stage2_persistence_semaphore = threading.Semaphore(1)
 _enrichment_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="inference-enrichment")
 
 
@@ -63,6 +75,12 @@ def _persist_base_rows(
         repository.connection.close()
 
 
+def _run_stage2_persistence(*args) -> None:
+    """Run one Stage 2 job at a time, even if callers queue multiple jobs."""
+    with _stage2_persistence_semaphore:
+        _persist_remaining_batches(*args)
+
+
 def _schedule_base_persistence(repository, predictions_df, feature_df, settings_snapshot, match_direction):
     """Use an independent connection in production; keep test doubles synchronous."""
     if type(repository) is not InferenceRepository:
@@ -79,7 +97,7 @@ def _schedule_base_persistence(repository, predictions_df, feature_df, settings_
         return None, None
     started = time.perf_counter()
     return (
-        _persistence_executor.submit(
+        _base_persistence_executor.submit(
             _persist_base_rows,
             predictions_df,
             feature_df,
@@ -722,7 +740,7 @@ def recommend(order_id: str, request: RecommendationRequest) -> RecommendationRe
                                 response_stage["row_count"] = len(top_predictions)
                             if not remaining_predictions_df.empty:
                                 if settings.async_remaining_persistence:
-                                    _persistence_executor.submit(_persist_remaining_batches, remaining_predictions_df, feature_df, feature_audit_rows, settings, len(predictions_df))
+                                    _stage2_persistence_executor.submit(_run_stage2_persistence, remaining_predictions_df, feature_df, feature_audit_rows, settings, len(predictions_df))
                                 else:
                                     _persist_remaining_batches(remaining_predictions_df, feature_df, feature_audit_rows, settings, len(predictions_df))
                     else:
@@ -959,8 +977,8 @@ def recommend_orders_for_provider(
                 )
                 stage["row_count"] = len(top_predictions)
             if persistence_enabled and not remaining.empty and settings.async_remaining_persistence:
-                _persistence_executor.submit(
-                    _persist_remaining_batches,
+                _stage2_persistence_executor.submit(
+                    _run_stage2_persistence,
                     remaining,
                     feature_df,
                     [],

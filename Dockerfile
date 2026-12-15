@@ -33,6 +33,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         libgomp1 \
+        libgssapi-krb5-2 \
     && python -c "import urllib.request; urllib.request.urlretrieve('https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb', '/tmp/packages-microsoft-prod.deb')" \
     && dpkg -i /tmp/packages-microsoft-prod.deb \
     && rm /tmp/packages-microsoft-prod.deb \
@@ -40,6 +41,12 @@ RUN apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends \
         msodbcsql18 \
         unixodbc \
+    && driver_path="$(sed -n 's/^Driver=//p' /etc/odbcinst.ini | head -n 1)" \
+    && echo "Registered SQL driver: ${driver_path}" \
+    && test -n "${driver_path}" \
+    && test -r "${driver_path}" \
+    && ldd "${driver_path}" \
+    && ! ldd "${driver_path}" | grep -q "not found" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

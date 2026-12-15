@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # Normal inference writes only to InferenceResults and InferenceTiming.
     legacy_validation_writes: bool = Field(default=False, alias="LEGACY_VALIDATION_WRITES")
     historical_query_workers: int = Field(default=6, alias="HISTORICAL_QUERY_WORKERS")
+    mapping_cache_ttl_seconds: int = Field(default=300, alias="MAPPING_CACHE_TTL_SECONDS")
+    provider_snapshot_table: str = Field(default="", alias="PROVIDER_SNAPSHOT_TABLE")
+    provider_snapshot_cache_ttl_seconds: int = Field(default=300, alias="PROVIDER_SNAPSHOT_CACHE_TTL_SECONDS")
+    use_provider_snapshot: bool = Field(default=False, alias="USE_PROVIDER_SNAPSHOT")
     mapping_mode: str = Field(default="sql", alias="MAPPING_MODE")
 
     model_version: str = Field(default="opm_lgbm_classifier_v1_6_2", alias="MODEL_VERSION")
