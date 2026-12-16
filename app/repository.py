@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import pandas as pd
 
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 # queries for every historical source connection.
 _TABLE_COLUMNS_CACHE: dict[str, set[str]] = {}
 _TABLE_EXISTS_CACHE: dict[str, bool] = {}
+_MAPPING_CACHE: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
+_MAPPING_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -190,16 +193,18 @@ class InferenceRepository:
         columns = self._optional_columns(
             self.settings.contact_table,
             "Record_Type_Name__c",
+            "RecordTypeName",
             "Has_Death_Certificate__c",
             "LicensedStates",
             "NPI_Number__c",
             "Has_Had_LOQ__c",
         )
+        record_type_column = columns["Record_Type_Name__c"] if columns["Record_Type_Name__c"] != "NULL" else columns["RecordTypeName"]
         where_clause = "WHERE SalesforceId = ?" if provider_id else ""
         sql = f"""
         SELECT
             CAST(SalesforceId AS nvarchar(64)) AS ProviderSalesforceId,
-            CAST(COALESCE({columns['Record_Type_Name__c']}, 'provider') AS nvarchar(32)) AS RecordTypeName,
+            CAST(COALESCE({record_type_column}, 'provider') AS nvarchar(32)) AS RecordTypeName,
             CAST(0 AS bit) AS IsDeleted,
             ProviderStatus AS ProviderStatus,
             PreferenceStatus AS PreferenceStatus,
@@ -312,6 +317,9 @@ class InferenceRepository:
         every clinician and provider-specialty row before filtering them in Python.
         The existing Python filters still run as a defensive compatibility check.
         """
+        if self.settings.use_provider_snapshot and self.settings.provider_snapshot_table:
+            return self.load_filtered_clinicians_from_snapshot(order_df, threshold)
+
         order = order_df.iloc[0]
         level = str(order.get("order_Provider_Level__c") or "").strip().lower()
         title = str(order.get("order_Provider_Title__c") or "").strip().lower()
@@ -335,11 +343,13 @@ class InferenceRepository:
         columns = self._optional_columns(
             self.settings.contact_table,
             "Record_Type_Name__c",
+            "RecordTypeName",
             "Has_Death_Certificate__c",
             "LicensedStates",
             "NPI_Number__c",
             "Has_Had_LOQ__c",
         )
+        record_type_column = columns["Record_Type_Name__c"] if columns["Record_Type_Name__c"] != "NULL" else columns["RecordTypeName"]
         has_crosswalk = self.table_exists(self.settings.specialty_crosswalk_table)
         if not has_crosswalk:
             return self._empty_clinician_frame()
@@ -390,13 +400,13 @@ class InferenceRepository:
                 c.MailingLongitude,
                 c.ProviderLevel,
                 c.ProviderTitle,
-                {columns['Record_Type_Name__c']} AS [Record_Type_Name__c],
+                {record_type_column} AS [Record_Type_Name__c],
                 {columns['Has_Death_Certificate__c']} AS [Has_Death_Certificate__c],
                 {columns['LicensedStates']} AS [LicensedStates],
                 {columns['NPI_Number__c']} AS [NPI_Number__c],
                 {columns['Has_Had_LOQ__c']} AS [Has_Had_LOQ__c]
             FROM {self.settings.contact_table} c
-            WHERE LOWER(LTRIM(RTRIM(COALESCE(CAST({columns['Record_Type_Name__c']} AS nvarchar(32)), 'provider')))) = 'provider'
+            WHERE LOWER(LTRIM(RTRIM(COALESCE(CAST({record_type_column} AS nvarchar(32)), 'provider')))) = 'provider'
               AND LOWER(LTRIM(RTRIM(COALESCE(CAST(c.ProviderStatus AS nvarchar(64)), '')))) = 'active'
               AND LOWER(LTRIM(RTRIM(COALESCE(CAST(c.PreferenceStatus AS nvarchar(64)), '')))) NOT IN ('not qualified', 'not interested')
               AND LOWER(LTRIM(RTRIM(COALESCE(CAST(c.Status AS nvarchar(64)), '')))) NOT IN ('deceased', 'do not contact')
@@ -440,6 +450,91 @@ class InferenceRepository:
         """
         return fetch_dataframe(self.connection, sql, params)
 
+    def load_filtered_clinicians_from_snapshot(self, order_df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+        """Load order-compatible providers from the refreshed provider snapshot."""
+        order = order_df.iloc[0]
+        level_tokens = direct_tokens(str(order.get("order_Provider_Level__c") or "").strip().lower())
+        title_tokens = direct_tokens(str(order.get("order_Provider_Title__c") or "").strip().lower())
+        specialty_tokens = sorted(direct_tokens(order.get("order_Specialty__c")))
+        role_groups = {
+            "physician": {"md", "do", "physician", "doctor"},
+            "advanced_practice": {"np", "pa", "crna", "advanced practitioner", "advanced practice"},
+        }
+        level_values = sorted(next((values for values in role_groups.values() if level_tokens & values), level_tokens))
+        title_groups = {"physician": {"md", "do"}, "advanced_practice": {"np", "pa", "crna"}}
+        title_values = sorted(next((values for values in title_groups.values() if title_tokens & values), title_tokens))
+        if not level_values or not title_values or not specialty_tokens:
+            return self._empty_clinician_frame()
+
+        def token_match_sql(column: str, values: list[str]) -> tuple[str, list[str]]:
+            normalized = f"'|' + REPLACE(REPLACE(REPLACE(REPLACE(LOWER(LTRIM(RTRIM(CAST({column} AS nvarchar(255))))), ';', '|'), ',', '|'), '/', '|'), ' ', '|') + '|'"
+            patterns = [f"%|{value.replace(' ', '|')}|%" for value in values]
+            return "(" + " OR ".join(f"{normalized} LIKE ?" for _ in patterns) + ")", patterns
+
+        level_match, level_params = token_match_sql("c.ProviderLevel", level_values)
+        title_match, title_params = token_match_sql("c.ProviderTitle", title_values)
+        params: list[object] = [float(threshold), json.dumps(specialty_tokens)] + level_params + title_params
+        table = self.settings.provider_snapshot_table
+        sql = f"""
+        WITH SpecialtyMatches AS
+        (
+            SELECT ps.ProviderSalesforceId,
+                   MAX(TRY_CAST(cw.specialty_match_tier AS float)) AS specialty_match_tier
+            FROM {self.settings.provider_specialty_table} ps
+            JOIN {self.settings.specialty_crosswalk_table} cw
+              ON LOWER(LTRIM(RTRIM(CAST(cw.clinician_specialty_norm AS nvarchar(255))))) = LOWER(LTRIM(RTRIM(CAST(ps.Specialty AS nvarchar(255)))))
+             AND cw.is_active = 1
+             AND TRY_CAST(cw.specialty_match_tier AS float) >= ?
+            WHERE LOWER(LTRIM(RTRIM(CAST(cw.order_specialty_norm AS nvarchar(255))))) IN
+                (SELECT [value] FROM OPENJSON(CAST(? AS nvarchar(max))))
+              AND (NULLIF(LTRIM(RTRIM(CAST(ps.ProviderPreference AS nvarchar(64)))), '') IS NULL
+                   OR LOWER(LTRIM(RTRIM(CAST(ps.ProviderPreference AS nvarchar(64))))) = 'practicing')
+            GROUP BY ps.ProviderSalesforceId
+        )
+        SELECT
+            c.ProviderSalesforceId,
+            CAST(c.RecordTypeName AS nvarchar(32)) AS RecordTypeName,
+            c.IsDeleted,
+            c.ProviderStatus,
+            c.PreferenceStatus,
+            c.ContactStatus,
+            c.DoNotCall,
+            CAST(COALESCE(c.HasDeathCertificate, 0) AS bit) AS HasDeathCertificate,
+            c.HomePhone,
+            c.MobilePhone,
+            c.Email,
+            c.AssignmentType AS clin_Assignment_Type__c,
+            c.ShiftType AS clin_Shift_Type__c,
+            c.LocationType AS clin_Location_Type__c,
+            c.LocumsOnly AS clin_Locums_Only__c,
+            c.GeographicPreferences AS clin_Geographic_Preferences__c,
+            c.LicensedStates AS clin_Licensed_States__c,
+            c.CVReceivedDate AS clin_CV_Received_Date__c,
+            c.NPI_Number AS clin_NPI_Number__c,
+            c.BoardCertifiedSpecialties AS clin_Board_Certified_Specialties__c,
+            c.HasHadLOQ AS clin_Has_Had_LOQ__c,
+            c.MailingLatitude AS clin_MailingLatitude,
+            c.MailingLongitude AS clin_MailingLongitude,
+            c.ProviderLevel AS clin_Provider_Level__c,
+            c.ProviderTitle AS clin_Provider_Title__c,
+            sm.specialty_match_tier
+        FROM {table} c
+        JOIN SpecialtyMatches sm ON sm.ProviderSalesforceId = c.ProviderSalesforceId
+        WHERE LOWER(LTRIM(RTRIM(COALESCE(c.RecordTypeName, 'provider')))) = 'provider'
+          AND LOWER(LTRIM(RTRIM(COALESCE(c.ProviderStatus, '')))) = 'active'
+          AND LOWER(LTRIM(RTRIM(COALESCE(c.PreferenceStatus, '')))) NOT IN ('not qualified', 'not interested')
+          AND LOWER(LTRIM(RTRIM(COALESCE(c.ContactStatus, '')))) NOT IN ('deceased', 'do not contact')
+          AND LOWER(LTRIM(RTRIM(COALESCE(c.DoNotCall, '')))) NOT IN ('true', '1', 'yes', 'y')
+          AND LOWER(LTRIM(RTRIM(COALESCE(c.HasDeathCertificate, '')))) NOT IN ('true', '1', 'yes', 'y')
+          AND (NULLIF(LTRIM(RTRIM(c.HomePhone)), '') IS NOT NULL
+               OR NULLIF(LTRIM(RTRIM(c.MobilePhone)), '') IS NOT NULL
+               OR NULLIF(LTRIM(RTRIM(c.Email)), '') IS NOT NULL)
+          AND {level_match}
+          AND {title_match}
+        OPTION (RECOMPILE)
+        """
+        return fetch_dataframe(self.connection, sql, params)
+
     def load_provider_specialties(self, provider_ids: list[str]) -> pd.DataFrame:
         if not provider_ids:
             return pd.DataFrame(columns=["ProviderSalesforceId", "Specialty__c", "Provider_Preference__c"])
@@ -460,8 +555,23 @@ class InferenceRepository:
         return fetch_dataframe(self.connection, sql)
 
     def load_mapping_table(self, table_name: str) -> pd.DataFrame:
+        cache_key = (self.settings.sql_server, self.settings.sql_database, table_name)
+        ttl = max(0, int(self.settings.mapping_cache_ttl_seconds))
+        now = monotonic()
+        if ttl:
+            with _MAPPING_CACHE_LOCK:
+                cached = _MAPPING_CACHE.get(cache_key)
+            if cached and now - cached[0] < ttl:
+                logger.debug("mapping_cache_hit table=%s age_seconds=%.3f", table_name, now - cached[0])
+                return cached[1].copy(deep=True)
+
         sql = f"SELECT order_token, clinician_token, relation FROM {table_name}"
-        return fetch_dataframe(self.connection, sql)
+        frame = fetch_dataframe(self.connection, sql)
+        if ttl:
+            with _MAPPING_CACHE_LOCK:
+                _MAPPING_CACHE[cache_key] = (monotonic(), frame.copy(deep=True))
+        logger.debug("mapping_cache_refresh table=%s rows=%d", table_name, len(frame))
+        return frame.copy(deep=True)
 
     def load_historical_bundle(
         self,

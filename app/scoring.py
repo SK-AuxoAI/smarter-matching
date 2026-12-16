@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,9 @@ class ShapDispatchPayload:
 
 
 class ModelScorer:
+    _process_artifact_cache: dict[tuple[str, str], ScoreArtifacts] = {}
+    _process_artifact_cache_lock = threading.Lock()
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._artifacts: ScoreArtifacts | None = None
@@ -39,6 +43,12 @@ class ModelScorer:
             return self._artifacts
         model_path = Path(self.settings.model_path)
         contract_path = Path(self.settings.feature_contract_path)
+        cache_key = (str(model_path.resolve()), str(contract_path.resolve()))
+        with self._process_artifact_cache_lock:
+            cached = self._process_artifact_cache.get(cache_key)
+        if cached is not None:
+            self._artifacts = cached
+            return cached
         if not model_path.exists():
             raise FileNotFoundError(str(model_path))
         if not contract_path.exists():
@@ -53,6 +63,8 @@ class ModelScorer:
                 f"Packaged model expects {model_count} features but contract defines {expected_count}: {model_path}"
             )
         self._artifacts = ScoreArtifacts(model=model, contract=contract)
+        with self._process_artifact_cache_lock:
+            self._process_artifact_cache[cache_key] = self._artifacts
         return self._artifacts
 
     def prepare_matrix(self, feature_df: pd.DataFrame) -> tuple[pd.DataFrame, str, str]:

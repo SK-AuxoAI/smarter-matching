@@ -57,13 +57,19 @@ class Settings(BaseSettings):
     require_output_tables: bool = Field(default=True, alias="REQUIRE_OUTPUT_TABLES")
     persist_shap: bool = Field(default=False, alias="PERSIST_SHAP")
     top_n_persist: int = Field(default=200, alias="TOP_N_PERSIST")
-    persistence_batch_size: int = Field(default=5000, alias="PERSISTENCE_BATCH_SIZE")
+    # Keep Stage 2 transactions bounded so they release SQL locks promptly.
+    # Deployments can override this (recommended range: 1000-2000).
+    persistence_batch_size: int = Field(default=2000, alias="PERSISTENCE_BATCH_SIZE")
     persist_remaining_shap: bool = Field(default=True, alias="PERSIST_REMAINING_SHAP")
     async_remaining_persistence: bool = Field(default=True, alias="ASYNC_REMAINING_PERSISTENCE")
     # Legacy prediction/SHAP tables are opt-in for temporary UAT comparison.
     # Normal inference writes only to InferenceResults and InferenceTiming.
     legacy_validation_writes: bool = Field(default=False, alias="LEGACY_VALIDATION_WRITES")
     historical_query_workers: int = Field(default=6, alias="HISTORICAL_QUERY_WORKERS")
+    mapping_cache_ttl_seconds: int = Field(default=300, alias="MAPPING_CACHE_TTL_SECONDS")
+    provider_snapshot_table: str = Field(default="", alias="PROVIDER_SNAPSHOT_TABLE")
+    provider_snapshot_cache_ttl_seconds: int = Field(default=300, alias="PROVIDER_SNAPSHOT_CACHE_TTL_SECONDS")
+    use_provider_snapshot: bool = Field(default=False, alias="USE_PROVIDER_SNAPSHOT")
     mapping_mode: str = Field(default="sql", alias="MAPPING_MODE")
 
     model_version: str = Field(default="opm_lgbm_classifier_v1_6_2", alias="MODEL_VERSION")

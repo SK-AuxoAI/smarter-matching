@@ -77,6 +77,12 @@ RUN apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends \
         msodbcsql18 \
         unixodbc \
+    && driver_path="$(sed -n 's/^Driver=//p' /etc/odbcinst.ini | head -n 1)" \
+    && echo "Registered SQL driver: ${driver_path}" \
+    && test -n "${driver_path}" \
+    && test -r "${driver_path}" \
+    && ldd "${driver_path}" \
+    && ! ldd "${driver_path}" | grep -q "not found" \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/* /tmp/* \
     && rm -rf /usr/local/lib/python3.12/site-packages/pip \
               /usr/local/lib/python3.12/site-packages/pip-*.dist-info \
