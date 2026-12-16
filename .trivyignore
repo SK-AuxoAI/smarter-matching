@@ -1,0 +1,68 @@
+# Accepted risks for the smarter-matching runtime image.
+#
+# Scope: every entry below is a Debian 13 (trixie) OS package finding with NO
+# fixed version available (Trivy status "affected" or "fix_deferred") as of
+# 2026-12-16, in a library the service cannot run without. All non-essential
+# packages have already been purged from the image (see Dockerfile).
+#
+# Each entry expires (exp:) after 90 days so it is re-reviewed. On review:
+#   1. Rebuild with `docker build --pull` to pick up any Debian fixes.
+#   2. Re-scan with `trivy image --ignorefile .trivyignore <image>`.
+#   3. Delete entries that no longer appear; re-justify and extend the rest.
+# Do NOT add entries that have a FixedVersion - upgrade those instead.
+
+# --- gcc runtime: libgcc-s1, libstdc++6, libgomp1, gcc-14-base ----------------
+# Required by LightGBM, numpy/scipy/scikit-learn native code and msodbcsql18.
+CVE-2026-102010 exp:2027-03-16
+CVE-2026-114690 exp:2027-03-16
+CVE-2026-114691 exp:2027-03-16
+CVE-2026-115455 exp:2027-03-16
+CVE-2026-115456 exp:2027-03-16
+CVE-2026-125709 exp:2027-03-16
+CVE-2026-95619 exp:2027-03-16
+
+# --- glibc: libc6 -------------------------------------------------------------
+# Required by every binary in the image.
+CVE-2026-145112 exp:2027-03-16
+CVE-2026-148716 exp:2027-03-16
+CVE-2026-146837 exp:2027-03-16
+CVE-2026-146838 exp:2027-03-16
+# Long-standing disputed issues that Debian marks "unimportant"; no fix planned.
+CVE-2010-4756 exp:2027-03-16
+CVE-2018-20796 exp:2027-03-16
+CVE-2019-1010022 exp:2027-03-16
+CVE-2019-1010023 exp:2027-03-16
+CVE-2019-1010024 exp:2027-03-16
+CVE-2019-1010025 exp:2027-03-16
+CVE-2019-9192 exp:2027-03-16
+
+# --- krb5 / GSSAPI: libkrb5-3, libgssapi-krb5-2, libk5crypto3, libkrb5support0
+# Hard dependency of the msodbcsql18 SQL Server driver.
+CVE-2026-107708 exp:2027-03-16
+CVE-2026-107778 exp:2027-03-16
+CVE-2024-26458 exp:2027-03-16
+CVE-2024-26461 exp:2027-03-16
+# In the kadmin dump tool, which is not installed in the image.
+CVE-2018-5709 exp:2027-03-16
+
+# --- OpenSSL: libssl3t64, openssl, openssl-provider-legacy --------------------
+# Required for TLS to Azure AD and SQL Server. Debian status: fix_deferred.
+# CVE-2026-95690 affects DTLS only; the service does not use DTLS.
+CVE-2026-95690 exp:2027-03-16
+CVE-2026-121481 exp:2027-03-16
+
+# --- unixODBC: libodbc2, libodbcinst2, unixodbc-common ------------------------
+# Required by pyodbc and msodbcsql18.
+CVE-2024-1013 exp:2027-03-16
+
+# --- bzip2: libbz2-1.0 --------------------------------------------------------
+# Python stdlib bz2 module. Issue is in the bzip2recover tool, which is not
+# installed (only the shared library is present).
+CVE-2026-42250 exp:2027-03-16
+
+# --- xz: liblzma5 -------------------------------------------------------------
+# Python stdlib lzma module. Encoder-side issues (data corruption / deadlock);
+# no Debian CVE assigned yet.
+TEMP-0000000-071C74 exp:2027-03-16
+TEMP-0000000-6EAC3E exp:2027-03-16
+TEMP-0000000-BA0480 exp:2027-03-16
