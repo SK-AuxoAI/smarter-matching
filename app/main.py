@@ -7,6 +7,7 @@ import time
 import json
 import math
 import threading
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -45,7 +46,58 @@ _stage2_persistence_executor = ThreadPoolExecutor(
     thread_name_prefix="inference-stage2-persist",
 )
 _stage2_persistence_semaphore = threading.Semaphore(1)
+_interactive_condition = threading.Condition()
+_active_interactive_requests = 0
+_waiting_interactive_requests = 0
 _enrichment_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="inference-enrichment")
+
+
+def _interactive_request(function):
+    """Give interactive requests priority over background Stage 2 work."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        global _active_interactive_requests, _waiting_interactive_requests
+        with _interactive_condition:
+            _waiting_interactive_requests += 1
+            _active_interactive_requests += 1
+            _waiting_interactive_requests -= 1
+        try:
+            return function(*args, **kwargs)
+        finally:
+            with _interactive_condition:
+                _active_interactive_requests -= 1
+                _interactive_condition.notify_all()
+    return wrapped
+
+
+def _is_retryable_stage2_error(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(token in text for token in (
+        "deadlock",
+        "lock request time out",
+        "timeout expired",
+        "08s01",
+        "40001",
+    ))
+
+
+def _run_stage2_write(operation, *, description: str, attempts: int = 3):
+    """Retry transient SQL contention without retrying permanent failures."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except Exception as error:
+            if not _is_retryable_stage2_error(error) or attempt == attempts:
+                raise
+            delay = float(2 ** (attempt - 1))
+            logger.warning(
+                "Retrying Stage 2 write description=%s attempt=%s delay=%.1fs error=%s",
+                description,
+                attempt + 1,
+                delay,
+                error,
+            )
+            time.sleep(delay)
 
 
 def _effective_persistence_enabled(request_persist_outputs: bool) -> bool:
@@ -77,6 +129,9 @@ def _persist_base_rows(
 
 def _run_stage2_persistence(*args) -> None:
     """Run one Stage 2 job at a time, even if callers queue multiple jobs."""
+    with _interactive_condition:
+        while _active_interactive_requests or _waiting_interactive_requests:
+            _interactive_condition.wait(timeout=1.0)
     with _stage2_persistence_semaphore:
         _persist_remaining_batches(*args)
 
@@ -232,15 +287,18 @@ def _persist_remaining_batches(
                 .apply(tuple, axis=1)
                 .isin(batch_keys)
             ].copy()
-            repository.write_inference_results(
-                batch,
-                batch_features,
-                [],
-                FEATURE_COLS,
-                result_status="COMPLETE",
-                shap_status="PENDING",
-                match_direction=match_direction,
-                candidate_count=total_candidate_count,
+            _run_stage2_write(
+                lambda: repository.write_inference_results(
+                    batch,
+                    batch_features,
+                    [],
+                    FEATURE_COLS,
+                    result_status="COMPLETE",
+                    shap_status="PENDING",
+                    match_direction=match_direction,
+                    candidate_count=total_candidate_count,
+                ),
+                description=f"base:{run_id}:{start}",
             )
             shap_rows = []
             if worker_scorer is not None:
@@ -251,13 +309,16 @@ def _persist_remaining_batches(
                     shap_rows = worker_scorer.dispatch_shap_async(payload, repository, persist=False)
             additional_attributes_df = _build_additional_attributes(batch_features, batch)
             batch_started = time.perf_counter()
-            repository.update_inference_result_payloads(
-                batch,
-                batch_features,
-                shap_rows,
-                additional_attributes_df,
-                FEATURE_COLS,
-                candidate_count=total_candidate_count,
+            _run_stage2_write(
+                lambda: repository.update_inference_result_payloads(
+                    batch,
+                    batch_features,
+                    shap_rows,
+                    additional_attributes_df,
+                    FEATURE_COLS,
+                    candidate_count=total_candidate_count,
+                ),
+                description=f"payload:{run_id}:{start}",
             )
             prediction_write_seconds += time.perf_counter() - batch_started
             if settings_snapshot.legacy_validation_writes:
@@ -416,6 +477,7 @@ def ready() -> dict:
 
 
 @app.post("/v1/orders/{order_id}/recommendations", response_model=RecommendationResponse)
+@_interactive_request
 def recommend(order_id: str, request: RecommendationRequest) -> RecommendationResponse:
     inference_run_id = f"opm_{order_id}_{uuid.uuid4().hex[:12]}"
     recorder = TimingRecorder(inference_run_id=inference_run_id, order_id=order_id)
@@ -787,6 +849,7 @@ def recommend(order_id: str, request: RecommendationRequest) -> RecommendationRe
 
 
 @app.post("/v1/providers/{provider_id}/orders", response_model=ProviderOrderRecommendationResponse)
+@_interactive_request
 def recommend_orders_for_provider(
     provider_id: str,
     request: RecommendationRequest,

@@ -57,7 +57,9 @@ class Settings(BaseSettings):
     require_output_tables: bool = Field(default=True, alias="REQUIRE_OUTPUT_TABLES")
     persist_shap: bool = Field(default=False, alias="PERSIST_SHAP")
     top_n_persist: int = Field(default=200, alias="TOP_N_PERSIST")
-    persistence_batch_size: int = Field(default=5000, alias="PERSISTENCE_BATCH_SIZE")
+    # Keep Stage 2 transactions bounded so they release SQL locks promptly.
+    # Deployments can override this (recommended range: 1000-2000).
+    persistence_batch_size: int = Field(default=2000, alias="PERSISTENCE_BATCH_SIZE")
     persist_remaining_shap: bool = Field(default=True, alias="PERSIST_REMAINING_SHAP")
     async_remaining_persistence: bool = Field(default=True, alias="ASYNC_REMAINING_PERSISTENCE")
     # Legacy prediction/SHAP tables are opt-in for temporary UAT comparison.
