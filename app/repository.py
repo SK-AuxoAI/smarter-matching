@@ -993,7 +993,7 @@ class InferenceRepository:
         INSERT INTO {self.settings.inference_results_table}
         (
             InferenceRunId, OrderSalesforceId, ProviderSalesforceId,
-            PredictionScore, ProviderRank, ModelFamily,
+            PredictionScore, ProviderRank, OrderRank, ModelFamily,
             BusinessModelVersion, FeatureVersion, ScoredAtUtc,
             FeatureValuesJson, ShapValuesJson, ResultStatus,
             ShapStatus, MatchDirection, CreatedAtUtc, UpdatedAtUtc,
@@ -1012,7 +1012,8 @@ class InferenceRepository:
                     str(row.OrderSalesforceId),
                     provider_id,
                     float(row.PredictionScore),
-                    int(row.ProviderRank),
+                    int(row.ProviderRank) if match_direction == "ORDER_TO_PROVIDER" else None,
+                    int(row.ProviderRank) if match_direction == "PROVIDER_TO_ORDER" else None,
                     str(getattr(row, "ModelFamily", "opm_lightgbm")),
                     model_version,
                     str(getattr(row, "FeatureVersion", model_version)),
@@ -1054,7 +1055,7 @@ class InferenceRepository:
         update_rows = [
             (
                 row[1], row[3], row[4], row[5], row[6], row[7], row[8],
-                 row[9], row[10], row[11], row[12], row[13], row[14], row[15], row[16], row[0], row[1], row[2],
+                row[9], row[10], row[11], row[12], row[13], row[14], row[15], row[16], row[17], row[0], row[1], row[2],
             )
             for row in rows
             if (row[0], row[1], row[2]) in existing_keys
@@ -1067,6 +1068,7 @@ class InferenceRepository:
             SET OrderSalesforceId = ?,
                 PredictionScore = ?,
                 ProviderRank = ?,
+                OrderRank = ?,
                 ModelFamily = ?,
                 BusinessModelVersion = ?,
                 FeatureVersion = ?,

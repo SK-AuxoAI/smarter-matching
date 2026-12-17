@@ -164,6 +164,51 @@ class DummyRepository:
             for provider_id in provider_ids
         ])
 
+    def load_clinician(self, provider_id):
+        clinicians = self.load_clinicians()
+        return clinicians.loc[clinicians["ProviderSalesforceId"].astype(str).eq(str(provider_id))].copy()
+
+    def load_provider_orders(self, provider_df=None):
+        if self.scenario == "provider_missing":
+            return pd.DataFrame()
+        return pd.DataFrame([
+            {
+                "OrderSalesforceId": "o1",
+                "EntryDate": "2026-01-01T00:00:00Z",
+                "order_Assignment_Type__c": "Locums",
+                "order_Shift_Type__c": "Day",
+                "order_Location_Type__c": "Onsite",
+                "order_account_ShippingState": "TX",
+                "order_Daily_Rate__c": 1000.0,
+                "order_Specialty__c": "Cardiology",
+                "order_Secondary_Specialty__c": "",
+                "order_Board_Certification_Required__c": "Yes",
+                "order_account_ShippingLatitude": 30.0,
+                "order_account_ShippingLongitude": -97.0,
+                "order_Provider_Level__c": "MD",
+                "order_Provider_Title__c": "MD",
+            },
+            {
+                "OrderSalesforceId": "o2",
+                "EntryDate": "2026-01-02T00:00:00Z",
+                "order_Assignment_Type__c": "Locums",
+                "order_Shift_Type__c": "Day",
+                "order_Location_Type__c": "Onsite",
+                "order_account_ShippingState": "TX",
+                "order_Daily_Rate__c": 900.0,
+                "order_Specialty__c": "Cardiology",
+                "order_Secondary_Specialty__c": "",
+                "order_Board_Certification_Required__c": "Yes",
+                "order_account_ShippingLatitude": 30.0,
+                "order_account_ShippingLongitude": -97.0,
+                "order_Provider_Level__c": "MD",
+                "order_Provider_Title__c": "MD",
+            },
+        ])
+
+    def load_provider_order_history(self, provider_id, order_ids, order_dates, npi=None):
+        return self.load_historical_bundle([provider_id], [npi] if npi else [])
+
     def validate_ready_tables(self):
         return {"source": [], "mapping": [], "output": []}
 
@@ -280,6 +325,30 @@ class DummyScorer:
         ])
 
 
+class ProviderDummyScorer(DummyScorer):
+    def score(self, feature_df, missing_features_by_provider, feature_completeness_by_provider):
+        rows = []
+        scores = {"o1": 0.9, "o2": 0.4}
+        for row in feature_df.itertuples(index=False):
+            order_id = str(row.OrderSalesforceId)
+            rows.append({
+                "OrderSalesforceId": order_id,
+                "ProviderSalesforceId": str(row.ProviderSalesforceId),
+                "InferenceRunId": feature_df["InferenceRunId"].iloc[0],
+                "PredictionScore": scores[order_id],
+                "ProviderRank": 0,
+                "ModelVersion": "opm_lgbm_classifier_v1_6_2",
+                "FeatureVersion": "v1.6.2",
+                "ExplanationStatus": "pending",
+                "FeatureCompleteness": feature_completeness_by_provider[str(row.ProviderSalesforceId)],
+                "MissingFeatures": missing_features_by_provider[str(row.ProviderSalesforceId)],
+                "CreatedAtUtc": "2026-01-01T00:00:00+00:00",
+            })
+        result = pd.DataFrame(rows).sort_values(["PredictionScore", "OrderSalesforceId"], ascending=[False, True]).reset_index(drop=True)
+        result["ProviderRank"] = range(1, len(result) + 1)
+        return result
+
+
 @pytest.fixture(autouse=True)
 def reset_fallback_repo():
     DummyRepository.fallback_repo = None
@@ -376,6 +445,37 @@ def test_recommendations_flow_persists_outputs(monkeypatch, client):
     assert len(repo.timings_written[0]) > 0
     assert len(repo.filter_audits_written[0]) == 2
     assert len(repo.feature_audit_rows_written[0]) == 2
+
+
+def test_provider_to_order_endpoint_ranks_orders_and_persists_direction(monkeypatch, client):
+    repo = DummyRepository(None, main_module.settings)
+    patch_flow(monkeypatch, repo, ProviderDummyScorer())
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        main_module.settings.model_copy(update={"sql_write_enabled": True, "persist_shap": False}),
+    )
+
+    response = client.post("/v1/providers/p1/orders", json={"persist_outputs": True})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ProviderSalesforceId"] == "p1"
+    assert body["CandidateCount"] == 2
+    assert [item["OrderSalesforceId"] for item in body["Recommendations"]] == ["o1", "o2"]
+    assert [item["OrderRank"] for item in body["Recommendations"]] == [1, 2]
+    assert repo.inference_results_written
+    assert repo.inference_results_written[0]["kwargs"]["match_direction"] == "PROVIDER_TO_ORDER"
+
+
+def test_provider_to_order_endpoint_returns_404_for_unknown_provider(monkeypatch, client):
+    repo = DummyRepository(None, main_module.settings)
+    patch_flow(monkeypatch, repo, ProviderDummyScorer())
+
+    response = client.post("/v1/providers/unknown/orders", json={"persist_outputs": False})
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Provider not found: unknown"
 
 
 def test_recommendations_flow_returns_empty_for_zero_candidates(monkeypatch, client):

@@ -217,7 +217,11 @@ def build_feature_matrix(
         training = training.loc[training["training_type"].ne("medical school")].copy()
         training["training_years_start"] = pd.to_numeric(training.get("training_years_start"), errors="coerce")
         first_training = training.groupby(training.get("npi").astype(str))["training_years_start"].min().dropna()
-        df["axuall_years_experience"] = df["clin_NPI_Number__c"].astype(str).map(lambda npi: float(ref_date.year - first_training.get(npi)) if npi in first_training else np.nan).astype("float32")
+        # Reindex once and perform the arithmetic as a vector operation.  The
+        # previous per-row callback was expensive for large candidate sets.
+        training_start = first_training.reindex(df["clin_NPI_Number__c"].astype(str))
+        experience = ref_date.year - training_start
+        df["axuall_years_experience"] = experience.to_numpy(dtype="float32", na_value=np.nan)
     else:
         df["axuall_years_experience"] = np.nan
 
@@ -272,8 +276,15 @@ def build_feature_matrix(
             merged_presents = merged_presents.loc[merged_presents["PresentOrderId"].astype(str) != str(df["OrderSalesforceId"].iloc[0])].copy()
             merged_presents = merged_presents.sort_values(["ProviderSalesforceId", "PresentDate"], ascending=[True, False]).groupby("ProviderSalesforceId").head(3)
             present_avg = merged_presents.groupby("ProviderSalesforceId")["Daily_Rate__c"].mean()
-            provider_rate = df.groupby(df["ProviderSalesforceId"].astype(str))["order_daily_rate"].first()
-            df["rate_vs_historical_presents"] = df["ProviderSalesforceId"].astype(str).map(lambda provider_id: float(provider_rate[provider_id] / present_avg[provider_id]) if provider_id in present_avg and pd.notna(provider_rate[provider_id]) and present_avg[provider_id] > 0 else np.nan).astype("float32")
+            provider_ids_for_rate = df["ProviderSalesforceId"].astype(str)
+            provider_rate = df.groupby(provider_ids_for_rate)["order_daily_rate"].first()
+            current_rate = provider_ids_for_rate.map(provider_rate)
+            historical_rate = provider_ids_for_rate.map(present_avg)
+            valid_rate = current_rate.notna() & historical_rate.gt(0)
+            df["rate_vs_historical_presents"] = (
+                (current_rate / historical_rate).where(valid_rate)
+                .astype("float32")
+            )
         else:
             df["rate_vs_historical_presents"] = np.nan
     else:
@@ -414,7 +425,12 @@ def build_feature_matrix(
 
     result = df[ID_COLS + FEATURE_COLS].copy()
     result["FeatureCompleteness"] = result["ProviderSalesforceId"].astype(str).map(feature_completeness_by_provider)
-    result["MissingFeatures"] = result["ProviderSalesforceId"].astype(str).map(lambda provider_id: list(missing_features_by_provider.get(provider_id, [])))
+    result["MissingFeatures"] = result["ProviderSalesforceId"].astype(str).map(
+        missing_features_by_provider.get
+    )
+    result["MissingFeatures"] = result["MissingFeatures"].map(
+        lambda value: value if isinstance(value, list) else []
+    )
     return FeatureBuildResult(
         feature_df=result,
         missing_features_by_provider=missing_features_by_provider,

@@ -8,11 +8,10 @@ from pydantic import BaseModel
 from app.features import FEATURE_COLS
 
 
-class RecommendationItem(BaseModel):
+class RecommendationItemBase(BaseModel):
     # Legacy names are retained for existing consumers.
     ProviderSalesforceId: str
     PredictionScore: float
-    ProviderRank: int
     ModelVersion: str
     FeatureCompleteness: str
     MissingFeatures: list[str]
@@ -24,8 +23,6 @@ class RecommendationItem(BaseModel):
     FeatureVersion: str | None = None
     ScoredTimestamp: datetime
     ResultsLastUpdated: datetime | None = None
-    MatchRank: int
-    PredictionScoreRaw: float
     FeatureImportanceJson: dict
     FeatureValuesJson: dict
     MilesToAssignment: float | None = None
@@ -37,6 +34,14 @@ class RecommendationItem(BaseModel):
     GeoPreferenceMatch: float | None = None
     PresentedHistory: float | None = None
     ShapStatus: str = "PENDING"
+
+
+class RecommendationItem(RecommendationItemBase):
+    ProviderRank: int
+
+
+class ProviderOrderRecommendationItem(RecommendationItemBase):
+    OrderRank: int
 
 
 class RecommendationResponse(BaseModel):
@@ -57,7 +62,7 @@ class ProviderOrderRecommendationResponse(BaseModel):
     ModelVersion: str
     FeatureCompleteness: str
     CandidateCount: int
-    Recommendations: list[RecommendationItem]
+    Recommendations: list[ProviderOrderRecommendationItem]
     Timings: list[dict]
     TimingSummary: dict
     OutputPersistence: dict
@@ -93,6 +98,9 @@ def build_response(
     feature_df: pd.DataFrame | None = None,
     shap_rows: list[dict] | None = None,
     shap_status: str = "COMPUTED",
+    item_model: type[RecommendationItemBase] = RecommendationItem,
+    rank_field: str = "ProviderRank",
+    response_model: type[BaseModel] = RecommendationResponse,
 ) -> RecommendationResponse:
     if predictions_df.empty:
         raise ValueError("No predictions generated.")
@@ -136,10 +144,9 @@ def build_response(
         scored_at = pd.to_datetime(row.CreatedAtUtc, utc=True).to_pydatetime()
         values = feature_payload(order_id, provider_id)
         shap_values = {name: clean(value) for name, value in shap_lookup.get((order_id, provider_id), {}).items()}
-        items.append(RecommendationItem(
+        item_values = dict(
             ProviderSalesforceId=provider_id,
             PredictionScore=float(row.PredictionScore),
-            ProviderRank=int(row.ProviderRank),
             ModelVersion=str(row.ModelVersion),
             FeatureCompleteness=str(row.FeatureCompleteness),
             MissingFeatures=list(row.MissingFeatures),
@@ -149,8 +156,6 @@ def build_response(
             FeatureVersion=clean(getattr(row, "FeatureVersion", None)),
             ScoredTimestamp=scored_at,
             ResultsLastUpdated=scored_at,
-            MatchRank=int(row.ProviderRank),
-            PredictionScoreRaw=float(row.PredictionScore),
             FeatureImportanceJson=shap_values,
             FeatureValuesJson=values,
             MilesToAssignment=value(order_id, provider_id, "distance_from_job_miles"),
@@ -162,10 +167,11 @@ def build_response(
             GeoPreferenceMatch=value(order_id, provider_id, "geographic_preference_match"),
             PresentedHistory=value(order_id, provider_id, "present_history"),
             ShapStatus=shap_status if shap_values else "PENDING",
-        ))
-    return RecommendationResponse(
+        )
+        item_values[rank_field] = int(row.ProviderRank)
+        items.append(item_model(**item_values))
+    response_values = dict(
         InferenceRunId=str(first.InferenceRunId),
-        OrderSalesforceId=str(first.OrderSalesforceId),
         ModelVersion=str(first.ModelVersion),
         FeatureCompleteness=str(first.FeatureCompleteness),
         CandidateCount=int(len(predictions_df)),
@@ -174,6 +180,11 @@ def build_response(
         TimingSummary=timing_summary or {},
         OutputPersistence=output_persistence or {},
     )
+    if response_model is ProviderOrderRecommendationResponse:
+        response_values["ProviderSalesforceId"] = str(first.ProviderSalesforceId)
+    else:
+        response_values["OrderSalesforceId"] = str(first.OrderSalesforceId)
+    return response_model(**response_values)
 
 
 def build_provider_response(
@@ -195,6 +206,9 @@ def build_provider_response(
         shap_rows=shap_rows,
         timing_summary=timing_summary,
         output_persistence=output_persistence,
+        item_model=ProviderOrderRecommendationItem,
+        rank_field="OrderRank",
+        response_model=ProviderOrderRecommendationResponse,
     )
     first = predictions_df.iloc[0]
     return ProviderOrderRecommendationResponse(
