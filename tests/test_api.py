@@ -456,7 +456,7 @@ def test_provider_to_order_endpoint_ranks_orders_and_persists_direction(monkeypa
         main_module.settings.model_copy(update={"sql_write_enabled": True, "persist_shap": False}),
     )
 
-    response = client.post("/v1/providers/p1/orders", json={"persist_outputs": True})
+    response = client.post("/v1/providers/p1/recommendations", json={"persist_outputs": True})
 
     assert response.status_code == 200
     body = response.json()
@@ -468,11 +468,21 @@ def test_provider_to_order_endpoint_ranks_orders_and_persists_direction(monkeypa
     assert repo.inference_results_written[0]["kwargs"]["match_direction"] == "PROVIDER_TO_ORDER"
 
 
+def test_provider_to_order_legacy_endpoint_remains_supported(monkeypatch, client):
+    repo = DummyRepository(None, main_module.settings)
+    patch_flow(monkeypatch, repo, ProviderDummyScorer())
+
+    response = client.post("/v1/providers/p1/orders", json={"persist_outputs": False})
+
+    assert response.status_code == 200
+    assert response.json()["Recommendations"][0]["OrderRank"] == 1
+
+
 def test_provider_to_order_endpoint_returns_404_for_unknown_provider(monkeypatch, client):
     repo = DummyRepository(None, main_module.settings)
     patch_flow(monkeypatch, repo, ProviderDummyScorer())
 
-    response = client.post("/v1/providers/unknown/orders", json={"persist_outputs": False})
+    response = client.post("/v1/providers/unknown/recommendations", json={"persist_outputs": False})
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Provider not found: unknown"

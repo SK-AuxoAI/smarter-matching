@@ -848,7 +848,17 @@ def recommend(order_id: str, request: RecommendationRequest) -> RecommendationRe
     return response
 
 
-@app.post("/v1/providers/{provider_id}/orders", response_model=ProviderOrderRecommendationResponse)
+@app.post(
+    "/v1/providers/{provider_id}/recommendations",
+    response_model=ProviderOrderRecommendationResponse,
+    summary="Get ranked order recommendations for a provider",
+)
+@app.post(
+    "/v1/providers/{provider_id}/orders",
+    response_model=ProviderOrderRecommendationResponse,
+    deprecated=True,
+    summary="Legacy provider-to-order recommendations endpoint",
+)
 @_interactive_request
 def recommend_orders_for_provider(
     provider_id: str,
